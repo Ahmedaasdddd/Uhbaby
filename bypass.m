@@ -65,13 +65,27 @@ static NSString *resolve_pointer_string(uintptr_t rawPtr) {
     return nil;
 }
 
+static BOOL looks_like_arm64_prologue(uintptr_t addr) {
+    uint32_t insn = 0;
+    if (!safe_read_bytes(addr, &insn, 4)) return NO;
+    // PACIBSP (0xD503237F)
+    if (insn == 0xD503237F) return YES;
+    // SUB SP, SP, #imm
+    if ((insn & 0xFF8003FF) == 0xD10003FF) return YES;
+    // STP Rt, Rt2, [SP, #imm]! or [SP, #imm]
+    if ((insn & 0xFFC003E0) == 0xA98003E0 || (insn & 0xFFC003E0) == 0xA90003E0) return YES;
+    // STP Dt, Dt2, [SP, #imm]!
+    if ((insn & 0xFFC003E0) == 0x6D8003E0 || (insn & 0xFFC003E0) == 0x6D0003E0) return YES;
+    return NO;
+}
+
 // ==========================================
 // 2. Top-Most Passthrough Console
 // ==========================================
-@interface RadarPassthroughWindow : UIWindow
+@interface CoreGatePassthroughWindow : UIWindow
 @end
 
-@implementation RadarPassthroughWindow
+@implementation CoreGatePassthroughWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
     if (hitView == self || hitView == self.rootViewController.view) {
@@ -81,8 +95,8 @@ static NSString *resolve_pointer_string(uintptr_t rawPtr) {
 }
 @end
 
-@interface MeemoXrefConsole : NSObject
-@property (nonatomic, strong) RadarPassthroughWindow *consoleWindow;
+@interface MeemoCoreGateConsole : NSObject
+@property (nonatomic, strong) CoreGatePassthroughWindow *consoleWindow;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIView *containerView;
 @property (nonatomic, strong) UIButton *toggleBtn;
@@ -93,15 +107,15 @@ static NSString *resolve_pointer_string(uintptr_t rawPtr) {
 - (void)displayText:(NSString *)text;
 @end
 
-static void run_xref_analysis(void);
+static void run_coregate_disasm(void);
 
-@implementation MeemoXrefConsole
+@implementation MeemoCoreGateConsole
 
 + (instancetype)shared {
-    static MeemoXrefConsole *inst = nil;
+    static MeemoCoreGateConsole *inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        inst = [[MeemoXrefConsole alloc] init];
+        inst = [[MeemoCoreGateConsole alloc] init];
     });
     return inst;
 }
@@ -124,10 +138,10 @@ static void run_xref_analysis(void);
 
     CGRect screenBounds = [UIScreen mainScreen].bounds;
     if (targetScene) {
-        self.consoleWindow = [[RadarPassthroughWindow alloc] initWithWindowScene:targetScene];
+        self.consoleWindow = [[CoreGatePassthroughWindow alloc] initWithWindowScene:targetScene];
         self.consoleWindow.frame = screenBounds;
     } else {
-        self.consoleWindow = [[RadarPassthroughWindow alloc] initWithFrame:screenBounds];
+        self.consoleWindow = [[CoreGatePassthroughWindow alloc] initWithFrame:screenBounds];
     }
 
     self.consoleWindow.windowLevel = 10000000.0;
@@ -141,12 +155,12 @@ static void run_xref_analysis(void);
     UIColor *accentCyan = [UIColor colorWithRed:0.0 green:0.95 blue:1.0 alpha:1.0];
 
     self.toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.toggleBtn.frame = CGRectMake(16, 42, 156, 32);
+    self.toggleBtn.frame = CGRectMake(16, 42, 168, 32);
     self.toggleBtn.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.09 alpha:0.98];
     self.toggleBtn.layer.cornerRadius = 8;
     self.toggleBtn.layer.borderWidth = 1.5;
     self.toggleBtn.layer.borderColor = accentCyan.CGColor;
-    [self.toggleBtn setTitle:@"XREF SCANNER [0-HOOK]" forState:UIControlStateNormal];
+    [self.toggleBtn setTitle:@"COREGATE DISASM [0-HOOK]" forState:UIControlStateNormal];
     [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
     self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
@@ -168,7 +182,7 @@ static void run_xref_analysis(void);
     scanBtn.frame = CGRectMake(w - 182, 6, 66, 24);
     scanBtn.backgroundColor = [UIColor systemOrangeColor];
     scanBtn.layer.cornerRadius = 5;
-    [scanBtn setTitle:@"Re-Scan" forState:UIControlStateNormal];
+    [scanBtn setTitle:@"Re-Dump" forState:UIControlStateNormal];
     [scanBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
     scanBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
     [scanBtn addTarget:self action:@selector(triggerRescan) forControlEvents:UIControlEventTouchUpInside];
@@ -192,7 +206,7 @@ static void run_xref_analysis(void);
     [hideBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
     UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 196, 24)];
-    titleLbl.text = @"MeemoApp XREFs & LOGIC";
+    titleLbl.text = @"CoreGate & NetGuard Disasm";
     titleLbl.textColor = [UIColor systemGreenColor];
     titleLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
 
@@ -201,7 +215,7 @@ static void run_xref_analysis(void);
     self.logView.textColor = [UIColor whiteColor];
     self.logView.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightMedium];
     self.logView.editable = NO;
-    self.logView.text = @"[*] Scanning MeemoApp __text & __cfstring XREFs...\n";
+    self.logView.text = @"[*] Disassembling _CRV_CoreGate, NVX_8A41C0 & NetGuards...\n";
 
     [self.containerView addSubview:titleLbl];
     [self.containerView addSubview:scanBtn];
@@ -238,7 +252,7 @@ static void run_xref_analysis(void);
 
 - (void)triggerRescan {
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        run_xref_analysis();
+        run_coregate_disasm();
     });
 }
 
@@ -257,7 +271,7 @@ static void run_xref_analysis(void);
 @end
 
 // ==========================================
-// 3. ARM64 & Mach-O XREF Engine
+// 3. Detailed ARM64 Disassembler with Block Discovery
 // ==========================================
 static NSString *describe_address(uintptr_t rawAddr, uintptr_t meemoBase, NSDictionary<NSNumber *, NSString *> *methodMap) {
     uintptr_t addr = strip_pac(rawAddr);
@@ -283,72 +297,30 @@ static NSString *describe_address(uintptr_t rawAddr, uintptr_t meemoBase, NSDict
     return [NSString stringWithFormat:@"0x%lx", (unsigned long)addr];
 }
 
-static uintptr_t find_function_start(uintptr_t pc, uintptr_t textStart, NSArray<NSNumber *> *sortedMethodStarts, uintptr_t meemoBase, NSString **outLabel) {
-    uintptr_t relPc = pc - meemoBase;
-    uintptr_t bestMethodOff = 0;
-
-    // Binary search nearest Objective-C method <= relPc
-    NSInteger lo = 0, hi = (NSInteger)sortedMethodStarts.count - 1;
-    while (lo <= hi) {
-        NSInteger mid = (lo + hi) / 2;
-        uintptr_t val = sortedMethodStarts[mid].unsignedLongValue;
-        if (val <= relPc) {
-            bestMethodOff = val;
-            lo = mid + 1;
-        } else {
-            hi = mid - 1;
-        }
-    }
-
-    uintptr_t candidate = (bestMethodOff > 0) ? (meemoBase + bestMethodOff) : textStart;
-    if (pc - candidate > 0x4000) {
-        candidate = (pc > 0x1000) ? (pc - 0x1000) : textStart;
-    }
-
-    // Scan backward from pc up to 0x1000 bytes for ARM64 prologue if closer than ObjC method
-    uintptr_t scanLimit = (pc - candidate > 0x1000) ? (pc - 0x1000) : candidate;
-    for (uintptr_t cur = pc; cur > scanLimit; cur -= 4) {
-        uint32_t insn = 0;
-        if (!safe_read_bytes(cur, &insn, 4)) break;
-        // PACIBSP (0xD503237F) or STP X29, X30, [SP, #imm]! (0xA9807BFD / 0xA9B07BFD ..)
-        if (insn == 0xD503237F || (insn & 0xFFC07FFF) == 0xA9807BFD) {
-            if (cur > candidate) {
-                candidate = cur;
-            }
-            break;
-        }
-    }
-
-    if (outLabel) {
-        if (candidate == meemoBase + bestMethodOff && bestMethodOff > 0) {
-            *outLabel = [NSString stringWithFormat:@"ObjC_Method_0x%lx", (unsigned long)bestMethodOff];
-        } else {
-            *outLabel = [NSString stringWithFormat:@"Sub_0x%lx", (unsigned long)(candidate - meemoBase)];
-        }
-    }
-    return candidate;
-}
-
-static void disassemble_function_full(uintptr_t funcStart,
-                                      uintptr_t highlightPc,
-                                      uintptr_t meemoBase,
-                                      NSString *title,
-                                      NSDictionary<NSNumber *, NSString *> *methodMap,
-                                      NSMutableString *out) {
-    [out appendFormat:@"\n=== DISASM: %@ (@ MeemoApp + 0x%lx, XREF @ +0x%lx) ===\n",
-     title, (unsigned long)(funcStart - meemoBase), (unsigned long)(highlightPc - meemoBase)];
+static void disassemble_range(uintptr_t startAddr,
+                              uintptr_t forcedEndAddr,
+                              uint32_t maxInsns,
+                              uintptr_t meemoBase,
+                              uintptr_t textStart,
+                              uintptr_t textSize,
+                              NSString *title,
+                              NSDictionary<NSNumber *, NSString *> *methodMap,
+                              NSMutableArray<NSNumber *> *discoveredBlocks,
+                              NSMutableSet<NSNumber *> *seenBlocks,
+                              NSMutableString *out) {
+    [out appendFormat:@"\n=== %@ (@ MeemoApp + 0x%lx) ===\n", title, (unsigned long)(startAddr - meemoBase)];
 
     uint64_t adrpPages[32] = {0};
     BOOL adrpValid[32] = {NO};
-    uintptr_t maxForwardBranch = highlightPc + 0x80;
+    uintptr_t maxForwardBranch = startAddr + 0x20;
 
-    for (uint32_t i = 0; i < 420; i++) {
-        uintptr_t pc = funcStart + (i * 4);
+    for (uint32_t i = 0; i < maxInsns; i++) {
+        uintptr_t pc = startAddr + (i * 4);
+        if (forcedEndAddr > 0 && pc >= forcedEndAddr) break;
+
         uint32_t insn = 0;
         if (!safe_read_bytes(pc, &insn, 4)) break;
-
         uintptr_t relOff = pc - meemoBase;
-        NSString *mark = (pc == highlightPc) ? @" >>>" : @"    ";
 
         // ADRP Xd, #page
         if ((insn & 0x9F000000) == 0x90000000) {
@@ -376,8 +348,17 @@ static void disassemble_function_full(uintptr_t funcStart,
                 }
                 NSString *str = resolve_pointer_string(target);
                 if (str) {
-                    [out appendFormat:@"%@ +0x%lx: ADD_STR %@ -> %@\n",
-                     mark, (unsigned long)relOff, describe_address(target, meemoBase, methodMap), str];
+                    [out appendFormat:@"  +0x%lx: ADD_STR %@ -> %@\n",
+                     (unsigned long)relOff, describe_address(target, meemoBase, methodMap), str];
+                } else if (target >= textStart && target < (textStart + textSize) && (target % 4 == 0) && target != pc) {
+                    if (looks_like_arm64_prologue(target)) {
+                        [out appendFormat:@"  +0x%lx: BLOCK_PTR -> Sub_0x%lx\n",
+                         (unsigned long)relOff, (unsigned long)(target - meemoBase)];
+                        if (discoveredBlocks && seenBlocks && ![seenBlocks containsObject:@(target)]) {
+                            [seenBlocks addObject:@(target)];
+                            [discoveredBlocks addObject:@(target)];
+                        }
+                    }
                 }
             } else if (rd < 31) {
                 adrpValid[rd] = NO;
@@ -395,17 +376,37 @@ static void disassemble_function_full(uintptr_t funcStart,
                     uintptr_t cleanVal = strip_pac(loadedVal);
                     NSString *str = resolve_pointer_string(cleanVal);
                     if (str) {
-                        [out appendFormat:@"%@ +0x%lx: LDR_STR %@ -> %@\n",
-                         mark, (unsigned long)relOff, describe_address(cleanVal, meemoBase, methodMap), str];
+                        [out appendFormat:@"  +0x%lx: LDR_STR %@ -> %@\n",
+                         (unsigned long)relOff, describe_address(cleanVal, meemoBase, methodMap), str];
                     } else if (cleanVal >= 0x100000000ULL) {
                         NSString *desc = describe_address(cleanVal, meemoBase, methodMap);
                         if (![desc hasPrefix:@"0x"]) {
-                            [out appendFormat:@"%@ +0x%lx: LDR_SYM -> %@\n", mark, (unsigned long)relOff, desc];
+                            [out appendFormat:@"  +0x%lx: LDR_SYM -> %@\n", (unsigned long)relOff, desc];
                         }
                     }
                 }
             }
             if (rt < 31) adrpValid[rt] = NO;
+        }
+        // MOVZ W0/X0, #imm16 (Return values)
+        else if ((insn & 0x7F80001F) == 0x52800000) {
+            uint32_t sf = (insn >> 31) & 1;
+            uint32_t hw = (insn >> 21) & 3;
+            uint64_t imm16 = (insn >> 5) & 0xFFFF;
+            uint64_t val = imm16 << (hw * 16);
+            [out appendFormat:@"  +0x%lx: MOVZ %s0, #0x%llx\n", (unsigned long)relOff, sf ? "X" : "W", val];
+        }
+        // ORR W0/X0, WZR/XZR, #imm (e.g., MOV W0, #1 = 0x320003E0)
+        else if (insn == 0x320003E0 || insn == 0xB24003E0) {
+            [out appendFormat:@"  +0x%lx: MOV %s0, #1\n", (unsigned long)relOff, (insn == 0xB24003E0) ? "X" : "W"];
+        }
+        // CMP Wn/Xn, #imm12
+        else if ((insn & 0x7F80001F) == 0x7100001F) {
+            uint32_t sf = (insn >> 31) & 1;
+            uint32_t rn = (insn >> 5) & 0x1F;
+            uint64_t imm12 = (insn >> 10) & 0xFFF;
+            if ((insn >> 22) & 0x1) imm12 <<= 12;
+            [out appendFormat:@"  +0x%lx: CMP %s%u, #0x%llx\n", (unsigned long)relOff, sf ? "X" : "W", rn, imm12];
         }
         // BL #imm26
         else if ((insn & 0xFC000000) == 0x94000000) {
@@ -413,20 +414,20 @@ static void disassemble_function_full(uintptr_t funcStart,
             int64_t off = (int64_t)imm26;
             if (off & 0x02000000) off |= ~0x03FFFFFFULL;
             uintptr_t target = pc + (uint64_t)(off << 2);
-            [out appendFormat:@"%@ +0x%lx: BL %@\n",
-             mark, (unsigned long)relOff, describe_address(target, meemoBase, methodMap)];
+            [out appendFormat:@"  +0x%lx: BL %@\n",
+             (unsigned long)relOff, describe_address(target, meemoBase, methodMap)];
         }
-        // B #imm26 (Unconditional branch / Tail-call)
+        // B #imm26
         else if ((insn & 0xFC000000) == 0x14000000) {
             uint32_t imm26 = insn & 0x03FFFFFF;
             int64_t off = (int64_t)imm26;
             if (off & 0x02000000) off |= ~0x03FFFFFFULL;
             uintptr_t target = pc + (uint64_t)(off << 2);
-            if (target > pc && (target - pc) < 0x2000 && target > maxForwardBranch) {
+            if (target > pc && (target - pc) < 0x3000 && target > maxForwardBranch) {
                 maxForwardBranch = target;
             }
-            [out appendFormat:@"%@ +0x%lx: B -> %@\n",
-             mark, (unsigned long)relOff, describe_address(target, meemoBase, methodMap)];
+            [out appendFormat:@"  +0x%lx: B -> %@\n",
+             (unsigned long)relOff, describe_address(target, meemoBase, methodMap)];
         }
         // B.cond #imm19
         else if ((insn & 0xFF000010) == 0x54000000) {
@@ -435,11 +436,11 @@ static void disassemble_function_full(uintptr_t funcStart,
             int64_t imm19 = (int64_t)((insn >> 5) & 0x7FFFF);
             if (imm19 & 0x40000) imm19 |= ~0x7FFFFULL;
             uintptr_t target = pc + (uint64_t)(imm19 << 2);
-            if (target > pc && (target - pc) < 0x2000 && target > maxForwardBranch) {
+            if (target > pc && (target - pc) < 0x3000 && target > maxForwardBranch) {
                 maxForwardBranch = target;
             }
-            [out appendFormat:@"%@ +0x%lx: B.%s -> +0x%lx\n",
-             mark, (unsigned long)relOff, condNames[cond], (unsigned long)(target - meemoBase)];
+            [out appendFormat:@"  +0x%lx: B.%s -> +0x%lx\n",
+             (unsigned long)relOff, condNames[cond], (unsigned long)(target - meemoBase)];
         }
         // CBZ / CBNZ
         else if ((insn & 0x7E000000) == 0x34000000) {
@@ -448,11 +449,11 @@ static void disassemble_function_full(uintptr_t funcStart,
             int64_t imm19 = (int64_t)((insn >> 5) & 0x7FFFF);
             if (imm19 & 0x40000) imm19 |= ~0x7FFFFULL;
             uintptr_t target = pc + (uint64_t)(imm19 << 2);
-            if (target > pc && (target - pc) < 0x2000 && target > maxForwardBranch) {
+            if (target > pc && (target - pc) < 0x3000 && target > maxForwardBranch) {
                 maxForwardBranch = target;
             }
-            [out appendFormat:@"%@ +0x%lx: %s X%u -> +0x%lx\n",
-             mark, (unsigned long)relOff, isNZ ? "CBNZ" : "CBZ", rt, (unsigned long)(target - meemoBase)];
+            [out appendFormat:@"  +0x%lx: %s X%u -> +0x%lx\n",
+             (unsigned long)relOff, isNZ ? "CBNZ" : "CBZ", rt, (unsigned long)(target - meemoBase)];
         }
         // TBZ / TBNZ
         else if ((insn & 0x7E000000) == 0x36000000) {
@@ -462,37 +463,29 @@ static void disassemble_function_full(uintptr_t funcStart,
             int64_t imm14 = (int64_t)((insn >> 5) & 0x3FFF);
             if (imm14 & 0x2000) imm14 |= ~0x3FFFULL;
             uintptr_t target = pc + (uint64_t)(imm14 << 2);
-            if (target > pc && (target - pc) < 0x2000 && target > maxForwardBranch) {
+            if (target > pc && (target - pc) < 0x3000 && target > maxForwardBranch) {
                 maxForwardBranch = target;
             }
-            [out appendFormat:@"%@ +0x%lx: %s X%u,#%u -> +0x%lx\n",
-             mark, (unsigned long)relOff, isNZ ? "TBNZ" : "TBZ", rt, bit, (unsigned long)(target - meemoBase)];
+            [out appendFormat:@"  +0x%lx: %s X%u,#%u -> +0x%lx\n",
+             (unsigned long)relOff, isNZ ? "TBNZ" : "TBZ", rt, bit, (unsigned long)(target - meemoBase)];
         }
         // RET / RETAA / RETAB
         else if (insn == 0xD65F03C0 || insn == 0xD65F0FFF || insn == 0xD65F0BFF) {
-            [out appendFormat:@"%@ +0x%lx: RET\n", mark, (unsigned long)relOff];
-            if (pc >= maxForwardBranch && i > 6) {
+            [out appendFormat:@"  +0x%lx: RET\n", (unsigned long)relOff];
+            if (forcedEndAddr == 0 && pc >= maxForwardBranch && i > 4) {
                 break;
             }
         }
     }
 }
 
-static void run_xref_analysis(void) {
+static void run_coregate_disasm(void) {
     NSMutableString *report = [NSMutableString string];
-    [report appendString:@"=== MeemoApp XREF & SERVER RESPONSE DISASM (0 HOOKS) ===\n\n"];
+    [report appendString:@"=== MeemoApp COREGATE, NVX_8A41C0 & NETGUARD DISASM (0 HOOKS) ===\n"];
 
     uintptr_t meemoBase = 0;
     NSMutableDictionary<NSNumber *, NSString *> *methodMap = [NSMutableDictionary dictionary];
-    NSMutableSet<NSNumber *> *methodStartsSet = [NSMutableSet set];
 
-    // 1. Dump key obfuscated classes & collect ALL MeemoApp ObjC method addresses
-    NSArray *focusClasses = @[@"u4K2qL", @"t4M1wP", @"r9N0c1", @"w1P7zQ", @"g9N2sD",
-                              @"_CRV_CoreGate", @"_CRV_TrustEvaluator",
-                              @"NVX_8A41C0", @"NVX_6E23C9", @"NVX_3F92E1", @"NVX_D931B5", @"NVX_4B87F2", @"NVX_7C14B8"];
-    NSSet *focusSet = [NSSet setWithArray:focusClasses];
-
-    [report appendString:@"--- 1. KEY OBFUSCATED CLASSES & METHODS ---\n"];
     unsigned int numClasses = 0;
     Class *allClasses = objc_copyClassList(&numClasses);
     for (unsigned int i = 0; i < numClasses; i++) {
@@ -500,10 +493,6 @@ static void run_xref_analysis(void) {
         const char *img = class_getImageName(c);
         if (img && strstr(img, "MeemoApp")) {
             NSString *cName = [NSString stringWithUTF8String:class_getName(c)];
-            BOOL isFocus = [focusSet containsObject:cName];
-            if (isFocus) {
-                [report appendFormat:@"Class: %@\n", cName];
-            }
             Class classesToInspect[2] = { c, object_getClass(c) };
             for (int k = 0; k < 2; k++) {
                 unsigned int mCount = 0;
@@ -517,10 +506,6 @@ static void run_xref_analysis(void) {
                         NSString *prefix = (k == 1) ? @"+" : @"-";
                         NSString *sig = [NSString stringWithFormat:@"%@[%@ %s]", prefix, cName, sel_getName(method_getName(methods[m]))];
                         methodMap[@(off)] = sig;
-                        [methodStartsSet addObject:@(off)];
-                        if (isFocus) {
-                            [report appendFormat:@"  %@ [%s] -> MeemoApp + 0x%lx\n", prefix, sel_getName(method_getName(methods[m])), (unsigned long)off];
-                        }
                     }
                 }
                 if (methods) free(methods);
@@ -531,256 +516,128 @@ static void run_xref_analysis(void) {
 
     if (meemoBase == 0) {
         [report appendString:@"ERROR: MeemoApp base not found.\n"];
-        [[MeemoXrefConsole shared] displayText:report];
+        [[MeemoCoreGateConsole shared] displayText:report];
         return;
     }
 
-    NSArray<NSNumber *> *sortedMethodStarts = [[methodStartsSet allObjects] sortedArrayUsingSelector:@selector(compare:)];
-
-    // 2. Parse Mach-O segments to locate __TEXT.__text, __TEXT.__cstring, and __cfstring
+    // Find __TEXT.__text bounds
+    uintptr_t textStart = 0, textSize = 0, slide = 0;
     struct mach_header_64 hdr;
-    if (!safe_read_bytes(meemoBase, &hdr, sizeof(hdr)) || hdr.magic != MH_MAGIC_64) return;
-
-    uintptr_t slide = 0;
-    BOOL slideFound = NO;
-    uintptr_t textStart = 0, textSize = 0;
-    uintptr_t cstrStart = 0, cstrSize = 0;
-    NSMutableArray<NSValue *> *cfstringRanges = [NSMutableArray array];
-
-    uintptr_t cmdAddr = meemoBase + sizeof(struct mach_header_64);
-    for (uint32_t i = 0; i < hdr.ncmds; i++) {
-        struct load_command lc;
-        if (!safe_read_bytes(cmdAddr, &lc, sizeof(lc))) break;
-        if (lc.cmd == LC_SEGMENT_64) {
-            struct segment_command_64 seg;
-            if (safe_read_bytes(cmdAddr, &seg, sizeof(seg))) {
-                if (strcmp(seg.segname, "__TEXT") == 0 && !slideFound) {
-                    slide = meemoBase - seg.vmaddr;
-                    slideFound = YES;
-                }
-                uintptr_t sectAddr = cmdAddr + sizeof(struct segment_command_64);
-                for (uint32_t s = 0; s < seg.nsects; s++) {
-                    struct section_64 sect;
-                    if (safe_read_bytes(sectAddr, &sect, sizeof(sect))) {
-                        if (strcmp(seg.segname, "__TEXT") == 0 && strncmp(sect.sectname, "__text", 6) == 0) {
-                            textStart = sect.addr + slide;
-                            textSize = sect.size;
-                        } else if (strcmp(seg.segname, "__TEXT") == 0 && strncmp(sect.sectname, "__cstring", 9) == 0) {
-                            cstrStart = sect.addr + slide;
-                            cstrSize = sect.size;
-                        } else if (strncmp(sect.sectname, "__cfstring", 10) == 0) {
-                            NSRange r = NSMakeRange((NSUInteger)(sect.addr + slide), (NSUInteger)sect.size);
-                            [cfstringRanges addObject:[NSValue valueWithRange:r]];
+    if (safe_read_bytes(meemoBase, &hdr, sizeof(hdr)) && hdr.magic == MH_MAGIC_64) {
+        uintptr_t cmdAddr = meemoBase + sizeof(struct mach_header_64);
+        for (uint32_t i = 0; i < hdr.ncmds; i++) {
+            struct load_command lc;
+            if (!safe_read_bytes(cmdAddr, &lc, sizeof(lc))) break;
+            if (lc.cmd == LC_SEGMENT_64) {
+                struct segment_command_64 seg;
+                if (safe_read_bytes(cmdAddr, &seg, sizeof(seg))) {
+                    if (strcmp(seg.segname, "__TEXT") == 0) {
+                        slide = meemoBase - seg.vmaddr;
+                        uintptr_t sectAddr = cmdAddr + sizeof(struct segment_command_64);
+                        for (uint32_t s = 0; s < seg.nsects; s++) {
+                            struct section_64 sect;
+                            if (safe_read_bytes(sectAddr, &sect, sizeof(sect)) && strncmp(sect.sectname, "__text", 6) == 0) {
+                                textStart = sect.addr + slide;
+                                textSize = sect.size;
+                                break;
+                            }
+                            sectAddr += sizeof(struct section_64);
                         }
                     }
-                    sectAddr += sizeof(struct section_64);
                 }
             }
+            cmdAddr += lc.cmdsize;
         }
-        cmdAddr += lc.cmdsize;
     }
 
-    // 3. Collect target string addresses (C-strings & CFStrings)
-    NSArray<NSString *> *needles = @[
-        @"Invalid key",
-        @"Network verification failed",
-        @"server-vip.online",
-        @"utun",
-        @"HTTPSEnable",
-        @"HTTP proxy",
-        @"HTTPS proxy",
-        @"vpn-proxy",
-        @"admin_fs_probe",
-        @"ecdh_p256",
-        @"BEGIN PUBLIC KEY",
-        @"remote-config",
-        @"remote-offset-provider",
-        @"GameLuaEnv",
-        @"ADMIN##menu",
-        @"crv.keychain",
-        @"nv_guest_session_token",
-        @"License activated",
-        @"Invalid License",
-        @"expires_at",
-        @"admincore"
+    NSMutableArray<NSNumber *> *discoveredBlocks = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *seenBlocks = [NSMutableSet set];
+
+    // 1. Disassemble _CRV_CoreGate methods
+    NSArray<NSNumber *> *coreGateOffsets = @[
+        @0x962dc, // +[_CRV_CoreGate sharedGate]
+        @0x96ae4, // -[_CRV_CoreGate init]
+        @0x97184, // -[_CRV_CoreGate _crv_endpoint_for_mode:]
+        @0x98214, // -[_CRV_CoreGate _crv_sync_tk:mode:completion:]
+        @0x9d5a8, // -[_CRV_CoreGate _crv_step_lease:seq:outToken:]
+        @0x9f81c, // -[_CRV_CoreGate _crv_unseal_slot:scale:]
+        @0x9fa7c  // -[_CRV_CoreGate _crv_snapshot_table]
     ];
 
-    NSMutableDictionary<NSNumber *, NSString *> *targetAddrToDesc = [NSMutableDictionary dictionary];
-    NSMutableSet<NSNumber *> *matchedCstrAddrs = [NSMutableSet set];
-
-    [report appendString:@"\n--- 2. MATCHED TARGET STRINGS IN __cstring ---\n"];
-    if (cstrStart > 0 && cstrSize > 0) {
-        uintptr_t cur = cstrStart;
-        uintptr_t end = cstrStart + cstrSize;
-        while (cur < end) {
-            NSString *str = safe_read_cstring(cur, 300);
-            if (str.length > 0) {
-                for (NSString *needle in needles) {
-                    if ([str rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                        targetAddrToDesc[@(cur)] = [NSString stringWithFormat:@"CSTR(\"%@\")", str];
-                        [matchedCstrAddrs addObject:@(cur)];
-                        [report appendFormat:@"  +0x%lx: \"%@\"\n", (unsigned long)(cur - meemoBase), str];
-                        break;
-                    }
-                }
-                cur += str.length + 1;
-            } else {
-                cur++;
-            }
-        }
+    [report appendString:@"\n==================== 1. _CRV_CoreGate METHODS ====================\n"];
+    for (NSNumber *offNum in coreGateOffsets) {
+        uintptr_t off = offNum.unsignedLongValue;
+        NSString *name = methodMap[offNum] ?: [NSString stringWithFormat:@"CoreGate_0x%lx", (unsigned long)off];
+        disassemble_range(meemoBase + off, 0, 900, meemoBase, textStart, textSize, name, methodMap, discoveredBlocks, seenBlocks, report);
     }
 
-    // Map __cfstring structs pointing to matched C-strings
-    for (NSValue *rangeVal in cfstringRanges) {
-        NSRange r = [rangeVal rangeValue];
-        uintptr_t cur = r.location;
-        uintptr_t end = r.location + r.length;
-        while (cur + 32 <= end) {
-            uint64_t cfStruct[4] = {0};
-            if (safe_read_bytes(cur, cfStruct, sizeof(cfStruct))) {
-                uintptr_t dataPtr = strip_pac(cfStruct[2]);
-                if ([matchedCstrAddrs containsObject:@(dataPtr)]) {
-                    NSString *orig = targetAddrToDesc[@(dataPtr)] ?: @"CFSTR";
-                    targetAddrToDesc[@(cur)] = [NSString stringWithFormat:@"CFSTR->%@", orig];
-                }
-            }
-            cur += 32;
-        }
+    // Disassemble all internal Blocks discovered inside _CRV_CoreGate (up to 2 levels deep)
+    [report appendString:@"\n==================== 1B. _CRV_CoreGate ASYNC BLOCKS ====================\n"];
+    NSUInteger blkIdx = 0;
+    while (blkIdx < discoveredBlocks.count && blkIdx < 24) {
+        uintptr_t blkAddr = discoveredBlocks[blkIdx].unsignedLongValue;
+        blkIdx++;
+        NSString *blkName = [NSString stringWithFormat:@"CoreGate_Block_Sub_0x%lx", (unsigned long)(blkAddr - meemoBase)];
+        disassemble_range(blkAddr, 0, 900, meemoBase, textStart, textSize, blkName, methodMap, discoveredBlocks, seenBlocks, report);
     }
 
-    // 4. Sweep __TEXT.__text in fast 64KB chunks to find all XREFs
-    [report appendString:@"\n--- 3. XREFS FOUND IN __TEXT.__text ---\n"];
-    NSMutableArray<NSDictionary *> *xrefHits = [NSMutableArray array];
+    // 2. Disassemble NVX_8A41C0 (Menu & Authorization Controller)
+    NSArray<NSNumber *> *nvx8AOffsets = @[
+        @0x124d1c4, // -[NVX_8A41C0 startRuntime]
+        @0x124d984, // -[NVX_8A41C0 mountOverlayInWindow:withConfig:]
+        @0x124e4c4, // -[NVX_8A41C0 syncConfigurationToRuntime]
+        @0x124ec28, // -[NVX_8A41C0 isMenuVisible]
+        @0x124ece8, // -[NVX_8A41C0 setMenuVisible:]
+        @0x124f010, // -[NVX_8A41C0 toggleMenu]
+        @0x124f10c, // -[NVX_8A41C0 isLaunchAuthorized]
+        @0x124f114  // -[NVX_8A41C0 setLaunchAuthorized:]
+    ];
 
-    if (textStart > 0 && textSize > 0 && targetAddrToDesc.count > 0) {
-        const size_t chunkBytes = 65536;
-        uint32_t *chunkBuf = (uint32_t *)malloc(chunkBytes);
-        if (chunkBuf) {
-            uint64_t regPage[32] = {0};
-            uintptr_t regPc[32] = {0};
-
-            for (uintptr_t offset = 0; offset < textSize; offset += chunkBytes) {
-                size_t toRead = MIN(chunkBytes, (size_t)(textSize - offset));
-                if (!safe_read_bytes(textStart + offset, chunkBuf, toRead)) continue;
-
-                size_t insnCount = toRead / 4;
-                for (size_t j = 0; j < insnCount; j++) {
-                    uintptr_t pc = textStart + offset + (j * 4);
-                    uint32_t insn = chunkBuf[j];
-
-                    // ADRP
-                    if ((insn & 0x9F000000) == 0x90000000) {
-                        uint32_t rd = insn & 0x1F;
-                        if (rd < 31) {
-                            uint64_t immlo = (insn >> 29) & 0x3;
-                            uint64_t immhi = (insn >> 5) & 0x7FFFF;
-                            int64_t imm = (int64_t)((immhi << 2) | immlo);
-                            if (imm & 0x100000) imm |= ~0x1FFFFFULL;
-                            regPage[rd] = (pc & ~0xFFFULL) + (uint64_t)(imm << 12);
-                            regPc[rd] = pc;
-                        }
-                    }
-                    // ADD Xd, Xn, #imm12
-                    else if ((insn & 0xFF800000) == 0x91000000) {
-                        uint32_t rd = insn & 0x1F;
-                        uint32_t rn = (insn >> 5) & 0x1F;
-                        if (rn < 31 && regPage[rn] != 0 && (pc - regPc[rn]) <= 64) {
-                            uint64_t imm12 = (insn >> 10) & 0xFFF;
-                            if ((insn >> 22) & 0x1) imm12 <<= 12;
-                            uintptr_t target = regPage[rn] + imm12;
-                            NSString *hitDesc = targetAddrToDesc[@(target)];
-                            if (hitDesc) {
-                                [xrefHits addObject:@{ @"pc": @(pc), @"desc": hitDesc }];
-                            }
-                            if (rd < 31) {
-                                regPage[rd] = target;
-                                regPc[rd] = pc;
-                            }
-                        } else if (rd < 31) {
-                            regPage[rd] = 0;
-                        }
-                    }
-                    // LDR Xt, [Xn, #uimm]
-                    else if ((insn & 0xFFC00000) == 0xF9400000) {
-                        uint32_t rt = insn & 0x1F;
-                        uint32_t rn = (insn >> 5) & 0x1F;
-                        if (rn < 31 && regPage[rn] != 0 && (pc - regPc[rn]) <= 64) {
-                            uint64_t imm12 = ((insn >> 10) & 0xFFF) * 8;
-                            uintptr_t ptrAddr = regPage[rn] + imm12;
-                            NSString *hitDesc = targetAddrToDesc[@(ptrAddr)];
-                            if (!hitDesc) {
-                                uint64_t val = 0;
-                                if (safe_read_bytes(ptrAddr, &val, 8)) {
-                                    hitDesc = targetAddrToDesc[@(strip_pac(val))];
-                                }
-                            }
-                            if (hitDesc) {
-                                [xrefHits addObject:@{ @"pc": @(pc), @"desc": hitDesc }];
-                            }
-                        }
-                        if (rt < 31) regPage[rt] = 0;
-                    }
-                    // ADR
-                    else if ((insn & 0x9F000000) == 0x10000000) {
-                        uint32_t rd = insn & 0x1F;
-                        uint64_t immlo = (insn >> 29) & 0x3;
-                        uint64_t immhi = (insn >> 5) & 0x7FFFF;
-                        int64_t imm = (int64_t)((immhi << 2) | immlo);
-                        if (imm & 0x100000) imm |= ~0x1FFFFFULL;
-                        uintptr_t target = pc + (uint64_t)imm;
-                        NSString *hitDesc = targetAddrToDesc[@(target)];
-                        if (hitDesc) {
-                            [xrefHits addObject:@{ @"pc": @(pc), @"desc": hitDesc }];
-                        }
-                        if (rd < 31) regPage[rd] = 0;
-                    }
-                }
-            }
-            free(chunkBuf);
-        }
+    [report appendString:@"\n==================== 2. NVX_8A41C0 (MENU & AUTH GATE) ====================\n"];
+    for (NSNumber *offNum in nvx8AOffsets) {
+        uintptr_t off = offNum.unsignedLongValue;
+        NSString *name = methodMap[offNum] ?: [NSString stringWithFormat:@"NVX_8A41C0_0x%lx", (unsigned long)off];
+        disassemble_range(meemoBase + off, 0, 600, meemoBase, textStart, textSize, name, methodMap, nil, nil, report);
     }
 
-    // 5. Group XREFs by enclosing function & disassemble unique functions
-    NSMutableSet<NSNumber *> *disassembledFuncs = [NSMutableSet set];
-    for (NSDictionary *hit in xrefHits) {
-        uintptr_t pc = [hit[@"pc"] unsignedLongValue];
-        NSString *desc = hit[@"desc"];
-        NSString *funcLabel = nil;
-        uintptr_t funcStart = find_function_start(pc, textStart, sortedMethodStarts, meemoBase, &funcLabel);
-        NSString *resolvedName = methodMap[@(funcStart - meemoBase)] ?: funcLabel;
+    // 3. Disassemble Network / VPN / Proxy / Jailbreak Guard Slice (0x125e180 .. 0x125f250)
+    [report appendString:@"\n==================== 3. NETWORK / VPN / PROXY GUARDS (0x125e180..0x125f250) ====================\n"];
+    disassemble_range(meemoBase + 0x125e180,
+                      meemoBase + 0x125f250,
+                      1200,
+                      meemoBase,
+                      textStart,
+                      textSize,
+                      @"+[NVX_88D1F7 noteUIState:hidden:] (Guard Slice)",
+                      methodMap,
+                      nil,
+                      nil,
+                      report);
 
-        [report appendFormat:@"  XREF @ +0x%lx in %@ -> %@\n",
-         (unsigned long)(pc - meemoBase), resolvedName, desc];
-
-        if (![disassembledFuncs containsObject:@(funcStart)] && disassembledFuncs.count < 14) {
-            [disassembledFuncs addObject:@(funcStart)];
-            disassemble_function_full(funcStart, pc, meemoBase, resolvedName, methodMap, report);
-        }
-    }
-
-    if (xrefHits.count == 0) {
-        [report appendString:@"  [!] 0 direct XREFs matched (strings may be XOR/stack encoded or in a different segment).\n"];
-    }
+    // 4. Disassemble NVX_B809F4 remote config/offset helpers
+    [report appendString:@"\n==================== 4. NVX_B809F4 REMOTE CONFIG HELPERS ====================\n"];
+    disassemble_range(meemoBase + 0x12981d0, 0, 400, meemoBase, textStart, textSize, @"NVX_B809F4_Helper_0x12981d0", methodMap, nil, nil, report);
+    disassemble_range(meemoBase + 0x1298cac, 0, 400, meemoBase, textStart, textSize, @"NVX_B809F4_Helper_0x1298cac", methodMap, nil, nil, report);
 
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
-    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_xrefs_report.txt"];
+    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_coregate_disasm.txt"];
     [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    [[MeemoXrefConsole shared] displayText:report];
+    [[MeemoCoreGateConsole shared] displayText:report];
 }
 
 // ==========================================
 // 4. Entry Point (0 Hooks)
 // ==========================================
 __attribute__((constructor))
-static void init_meemo_xrefs(void) {
+static void init_meemo_coregate_disasm(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [[MeemoXrefConsole shared] setupUI];
+            [[MeemoCoreGateConsole shared] setupUI];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                run_xref_analysis();
+                run_coregate_disasm();
             });
         });
     });
