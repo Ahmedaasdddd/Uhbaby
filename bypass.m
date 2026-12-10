@@ -1,8 +1,8 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
-#import <mach-o/nlist.h>
 #import <mach-o/getsect.h>
 #import <dlfcn.h>
 
@@ -22,7 +22,7 @@
 }
 @end
 
-@interface DeepInspectorConsole : NSObject
+@interface TargetLocatorConsole : NSObject
 @property (nonatomic, strong) RadarPassthroughWindow *consoleWindow;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIView *containerView;
@@ -34,15 +34,15 @@
 - (void)displayText:(NSString *)text;
 @end
 
-static void run_deep_inspection(void);
+static void run_target_locator(void);
 
-@implementation DeepInspectorConsole
+@implementation TargetLocatorConsole
 
 + (instancetype)shared {
-    static DeepInspectorConsole *inst = nil;
+    static TargetLocatorConsole *inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        inst = [[DeepInspectorConsole alloc] init];
+        inst = [[TargetLocatorConsole alloc] init];
     });
     return inst;
 }
@@ -87,7 +87,7 @@ static void run_deep_inspection(void);
     self.toggleBtn.layer.cornerRadius = 8;
     self.toggleBtn.layer.borderWidth = 1.5;
     self.toggleBtn.layer.borderColor = accentCyan.CGColor;
-    [self.toggleBtn setTitle:@"INSPECT [0-HOOK]" forState:UIControlStateNormal];
+    [self.toggleBtn setTitle:@"LOCATOR [0-HOOK]" forState:UIControlStateNormal];
     [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
     self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
@@ -133,7 +133,7 @@ static void run_deep_inspection(void);
     [hideBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
     UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 196, 24)];
-    titleLbl.text = @"DEEP INSPECTOR";
+    titleLbl.text = @"TARGET LOCATOR";
     titleLbl.textColor = [UIColor systemGreenColor];
     titleLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
 
@@ -142,7 +142,7 @@ static void run_deep_inspection(void);
     self.logView.textColor = [UIColor whiteColor];
     self.logView.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightMedium];
     self.logView.editable = NO;
-    self.logView.text = @"[*] Inspecting CheckNewDylib...\n";
+    self.logView.text = @"[*] Locating ADMIN UI Binary...\n";
 
     [self.containerView addSubview:titleLbl];
     [self.containerView addSubview:scanBtn];
@@ -178,7 +178,7 @@ static void run_deep_inspection(void);
 }
 
 - (void)triggerRescan {
-    run_deep_inspection();
+    run_target_locator();
 }
 
 - (void)copyLogs {
@@ -196,156 +196,150 @@ static void run_deep_inspection(void);
 @end
 
 // ==========================================
-// 2. Read-Only Mach-O & Runtime Memory Dumper
+// 2. Read-Only Target Locator & Stub Dumper
 // ==========================================
-static void extract_strings_from_section(const struct mach_header_64 *hdr,
-                                         const char *segname,
-                                         const char *sectname,
-                                         NSMutableArray<NSString *> *outList) {
-    unsigned long sectSize = 0;
-    uint8_t *sectData = getsectiondata(hdr, segname, sectname, &sectSize);
-    if (!sectData || sectSize == 0) return;
-
-    const char *ptr = (const char *)sectData;
-    const char *end = ptr + sectSize;
-    NSMutableString *current = [NSMutableString string];
-
-    while (ptr < end) {
-        unsigned char c = (unsigned char)(*ptr);
-        if (c >= 32 && c <= 126) {
-            [current appendFormat:@"%c", c];
-        } else {
-            if (current.length >= 4) {
-                [outList addObject:[current copy]];
-            }
-            [current setString:@""];
-        }
-        ptr++;
+static NSString *describe_imp_owner(IMP imp) {
+    if (!imp) return @"NULL IMP";
+    Dl_info info;
+    if (dladdr((void *)imp, &info) && info.dli_fname) {
+        const char *shortName = strrchr(info.dli_fname, '/');
+        shortName = shortName ? shortName + 1 : info.dli_fname;
+        uintptr_t offset = (uintptr_t)imp - (uintptr_t)info.dli_fbase;
+        return [NSString stringWithFormat:@"%s + 0x%lx", shortName, (unsigned long)offset];
     }
-    if (current.length >= 4) {
-        [outList addObject:[current copy]];
-    }
+    return [NSString stringWithFormat:@"ANONYMOUS_MEM (0x%lx)", (unsigned long)imp];
 }
 
-static void run_deep_inspection(void) {
-    NSMutableString *fullReport = [NSMutableString string];
-    NSMutableString *summaryView = [NSMutableString string];
+static void run_target_locator(void) {
+    NSMutableString *report = [NSMutableString string];
+    [report appendString:@"=== TARGET LOCATOR REPORT (0 HOOKS) ===\n\n"];
 
+    // 1. Inspect Active UIWindows & ViewControllers to find who owns ADMIN UI
+    [report appendString:@"--- 1. UI WINDOWS & ADMIN UI OWNER ---\n"];
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *win in ws.windows) {
+            if ([win isKindOfClass:[RadarPassthroughWindow class]]) continue;
+            IMP winImp = class_getMethodImplementation([win class], @selector(layoutSubviews));
+            [report appendFormat:@"Window: %@ (Level: %.0f) -> %@\n",
+             NSStringFromClass([win class]), win.windowLevel, describe_imp_owner(winImp)];
+
+            if (win.rootViewController) {
+                IMP vcImp = class_getMethodImplementation([win.rootViewController class], @selector(viewDidLoad));
+                [report appendFormat:@"  RootVC: %@ -> %@\n",
+                 NSStringFromClass([win.rootViewController class]), describe_imp_owner(vcImp)];
+
+                for (UIView *sub in win.rootViewController.view.subviews) {
+                    IMP subImp = class_getMethodImplementation([sub class], @selector(drawRect:));
+                    IMP layImp = class_getMethodImplementation([sub class], @selector(layoutSubviews));
+                    [report appendFormat:@"    Subview: %@ | lay: %@ | draw: %@\n",
+                     NSStringFromClass([sub class]), describe_imp_owner(layImp), describe_imp_owner(subImp)];
+                }
+            }
+            for (UIView *wsub in win.subviews) {
+                IMP layImp = class_getMethodImplementation([wsub class], @selector(layoutSubviews));
+                [report appendFormat:@"  WinSubview: %@ -> %@\n",
+                 NSStringFromClass([wsub class]), describe_imp_owner(layImp)];
+            }
+        }
+    }
+
+    // 2. Inspect Main Executable (ShadowTrackerExtra) Segments for Injected Sections
+    [report appendString:@"\n--- 2. MAIN EXECUTABLE SEGMENTS ---\n"];
     uint32_t count = _dyld_image_count();
-    BOOL found = NO;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        if (!hdr || hdr->magic != MH_MAGIC_64) continue;
+        if (hdr->filetype == MH_EXECUTE) {
+            const char *name = _dyld_get_image_name(i);
+            [report appendFormat:@"Main Binary: %s\n", name ?: "unknown"];
+            uintptr_t cur = (uintptr_t)hdr + sizeof(struct mach_header_64);
+            for (uint32_t c = 0; c < hdr->ncmds; c++) {
+                struct load_command *lc = (struct load_command *)cur;
+                if (lc->cmd == LC_SEGMENT_64) {
+                    struct segment_command_64 *seg = (struct segment_command_64 *)cur;
+                    [report appendFormat:@"  SEG %s (vmaddr: 0x%llx, vmsize: 0x%llx)\n",
+                     seg->segname, seg->vmaddr, seg->vmsize];
+                    struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64));
+                    for (uint32_t s = 0; s < seg->nsects; s++) {
+                        if (strcmp(seg->segname, "__TEXT") != 0 && strcmp(seg->segname, "__DATA") != 0 && strcmp(seg->segname, "__DATA_CONST") != 0) {
+                            [report appendFormat:@"    CUSTOM SECT %s,%s (size: 0x%llx)\n",
+                             sect[s].segname, sect[s].sectname, sect[s].size];
+                        }
+                    }
+                }
+                cur += lc->cmdsize;
+            }
+            break;
+        }
+    }
 
+    // 3. Dump the exact 148 bytes (0x94) of CheckNewDylib __text + 0x40 __const
+    [report appendString:@"\n--- 3. CheckNewDylib RAW ARM64 BYTES ---\n"];
     for (uint32_t i = 0; i < count; i++) {
         const char *name = _dyld_get_image_name(i);
         if (!name || strcasestr(name, "CheckNewDylib") == NULL) continue;
-
-        found = YES;
         const struct mach_header_64 *hdr = (const struct mach_header_64 *)_dyld_get_image_header(i);
-        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
         if (!hdr || hdr->magic != MH_MAGIC_64) break;
 
-        [fullReport appendFormat:@"=== CheckNewDylib Deep Report ===\nPath: %s\nBase: 0x%lx | Slide: 0x%lx\n\n",
-         name, (unsigned long)hdr, (unsigned long)slide];
-        [summaryView appendString:@"[+] CheckNewDylib Inspected (0 Hooks)\n"];
-
-        // 1. Parse Segments & Symtab
-        struct segment_command_64 *linkedit_seg = NULL;
-        struct symtab_command *symtab_cmd = NULL;
-        uintptr_t cur = (uintptr_t)hdr + sizeof(struct mach_header_64);
-
-        [fullReport appendString:@"--- 1. MACHO SECTIONS ---\n"];
-        for (uint32_t c = 0; c < hdr->ncmds; c++) {
-            struct load_command *lc = (struct load_command *)cur;
-            if (lc->cmd == LC_SEGMENT_64) {
-                struct segment_command_64 *seg = (struct segment_command_64 *)cur;
-                if (strcmp(seg->segname, SEG_LINKEDIT) == 0) {
-                    linkedit_seg = seg;
-                }
-                [fullReport appendFormat:@"SEG %s (vmsize: 0x%llx)\n", seg->segname, seg->vmsize];
-                struct section_64 *sect = (struct section_64 *)(cur + sizeof(struct segment_command_64));
-                for (uint32_t s = 0; s < seg->nsects; s++) {
-                    [fullReport appendFormat:@"  SECT %s,%s (size: 0x%llx)\n",
-                     sect[s].segname, sect[s].sectname, sect[s].size];
-                }
-            } else if (lc->cmd == LC_SYMTAB) {
-                symtab_cmd = (struct symtab_command *)cur;
-            }
-            cur += lc->cmdsize;
-        }
-
-        // 2. Imported External APIs (Shows exact VPN, Network, Anti-Hook APIs used)
-        [fullReport appendString:@"\n--- 2. IMPORTED EXTERNAL APIS ---\n"];
-        [summaryView appendString:@"\n[Imported APIs]:\n"];
-        if (linkedit_seg && symtab_cmd && symtab_cmd->nsyms > 0) {
-            uintptr_t linkedit_base = (uintptr_t)slide + linkedit_seg->vmaddr - linkedit_seg->fileoff;
-            struct nlist_64 *symtab = (struct nlist_64 *)(linkedit_base + symtab_cmd->symoff);
-            char *strtab = (char *)(linkedit_base + symtab_cmd->stroff);
-
-            for (uint32_t s = 0; s < symtab_cmd->nsyms; s++) {
-                if ((symtab[s].n_type & N_TYPE) == N_UNDF &&
-                    symtab[s].n_un.n_strx > 0 &&
-                    symtab[s].n_un.n_strx < symtab_cmd->strsize) {
-                    const char *sym = strtab + symtab[s].n_un.n_strx;
-                    NSString *symStr = [NSString stringWithUTF8String:sym];
-                    if (symStr) {
-                        [fullReport appendFormat:@"  %@\n", symStr];
-                        [summaryView appendFormat:@"  %@\n", symStr];
-                    }
-                }
+        unsigned long textSize = 0;
+        uint8_t *textData = getsectiondata(hdr, "__TEXT", "__text", &textSize);
+        if (textData && textSize > 0) {
+            [report appendFormat:@"__text (%lu bytes):\n", textSize];
+            for (unsigned long off = 0; off + 4 <= textSize; off += 4) {
+                uint32_t word = *(uint32_t *)(textData + off);
+                [report appendFormat:@"  +0x%02lx: %08x\n", off, word];
             }
         }
 
-        // 3. Objective-C Classes & Selectors inside CheckNewDylib
-        NSMutableArray<NSString *> *objcItems = [NSMutableArray array];
-        extract_strings_from_section(hdr, "__TEXT", "__objc_classname", objcItems);
-        extract_strings_from_section(hdr, "__TEXT", "__objc_methname", objcItems);
-
-        [fullReport appendString:@"\n--- 3. OBJC CLASSES & METHODS ---\n"];
-        [summaryView appendString:@"\n[ObjC Methods]:\n"];
-        for (NSString *item in objcItems) {
-            [fullReport appendFormat:@"  %@\n", item];
-            [summaryView appendFormat:@"  %@\n", item];
-        }
-
-        // 4. Runtime Decrypted Strings in __DATA & __DATA_CONST
-        NSMutableArray<NSString *> *runtimeDataStrings = [NSMutableArray array];
-        extract_strings_from_section(hdr, "__DATA", "__data", runtimeDataStrings);
-        extract_strings_from_section(hdr, "__DATA", "__bss", runtimeDataStrings);
-        extract_strings_from_section(hdr, "__DATA", "__common", runtimeDataStrings);
-        extract_strings_from_section(hdr, "__DATA_CONST", "__const", runtimeDataStrings);
-
-        [fullReport appendString:@"\n--- 4. RUNTIME __DATA STRINGS ---\n"];
-        [summaryView appendString:@"\n[Runtime Data]:\n"];
-        for (NSString *rs in runtimeDataStrings) {
-            [fullReport appendFormat:@"  %@\n", rs];
-            if (rs.length >= 5 && rs.length <= 200) {
-                [summaryView appendFormat:@"  %@\n", rs];
+        unsigned long constSize = 0;
+        uint8_t *constData = getsectiondata(hdr, "__TEXT", "__const", &constSize);
+        if (constData && constSize > 0) {
+            [report appendFormat:@"__const (%lu bytes):\n  ", constSize];
+            for (unsigned long off = 0; off < constSize; off++) {
+                [report appendFormat:@"%02x ", constData[off]];
             }
+            [report appendString:@"\n"];
         }
         break;
     }
 
-    if (!found) {
-        [summaryView appendString:@"[-] CheckNewDylib not found in image list.\n"];
+    // 4. List Files inside CheckNewDylib.framework & App Root
+    [report appendString:@"\n--- 4. BUNDLE FILES ---\n"];
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    NSString *fwDir = [bundlePath stringByAppendingPathComponent:@"Frameworks/CheckNewDylib.framework"];
+    NSArray *fwFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:fwDir error:nil];
+    [report appendFormat:@"CheckNewDylib.framework files: %@\n", fwFiles ?: @[]];
+
+    NSArray *rootFiles = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:bundlePath error:nil];
+    for (NSString *rf in rootFiles) {
+        NSString *low = rf.lowercaseString;
+        if ([low containsString:@"dylib"] || [low containsString:@"mod"] || [low containsString:@"admin"] ||
+            [low containsString:@"check"] || [low containsString:@"dat"] || [low containsString:@"bin"]) {
+            [report appendFormat:@"  Root candidate: %@\n", rf];
+        }
     }
 
+    // Save to Documents/target_locator_report.txt
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
-    NSString *reportPath = [docsDir stringByAppendingPathComponent:@"checknew_full_report.txt"];
-    [fullReport writeToFile:reportPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *outPath = [docsDir stringByAppendingPathComponent:@"target_locator_report.txt"];
+    [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    [[DeepInspectorConsole shared] displayText:summaryView];
+    [[TargetLocatorConsole shared] displayText:report];
 }
 
 // ==========================================
 // 3. Entry Point (0 Hooks)
 // ==========================================
 __attribute__((constructor))
-static void init_deep_inspector(void) {
+static void init_target_locator(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [[DeepInspectorConsole shared] setupUI];
-            run_deep_inspection();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[TargetLocatorConsole shared] setupUI];
+            run_target_locator();
         });
     });
 }
