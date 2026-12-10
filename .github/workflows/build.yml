@@ -16,13 +16,17 @@ jobs:
       - name: Compile Radar Console Dylib
         run: |
           xcrun -sdk iphoneos clang -arch arm64 \
-            -miphoneos-version-min=14.0 \
+            -miphoneos-version-min=15.0 \
             -dynamiclib \
             -O2 \
             -fobjc-arc \
             -framework Foundation \
             -framework UIKit \
             -framework QuartzCore \
+            -framework CoreGraphics \
+            -framework CFNetwork \
+            -framework SystemConfiguration \
+            -framework Security \
             -install_name @executable_path/Frameworks/AntiVPNBypass.dylib \
             bypass.m -o AntiVPNBypass.dylib
           codesign -f -s - AntiVPNBypass.dylib
