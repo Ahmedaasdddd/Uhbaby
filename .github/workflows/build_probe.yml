@@ -1,0 +1,19 @@
+name: Build Probe Dylib
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare & Compile Dylib
+        run: |
+          sed -i '' 's|#import <mach/mach_vm.h>|extern "C" kern_return_t mach_vm_protect(vm_map_t, mach_vm_address_t, mach_vm_size_t, boolean_t, vm_prot_t);|' meemo_vector_probe.mm
+          xcrun -sdk iphoneos clang++ -arch arm64 -dynamiclib \
+            -framework Foundation -framework UIKit \
+            -fobjc-arc -O2 \
+            meemo_vector_probe.mm -o meemo_vector_probe.dylib
+      - name: Upload Dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: meemo_vector_probe
+          path: meemo_vector_probe.dylib
