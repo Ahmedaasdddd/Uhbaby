@@ -8,12 +8,8 @@
 #import <mach-o/loader.h>
 #import <mach-o/nlist.h>
 
-#if __has_feature(ptrauth_calls)
-#import <ptrauth.h>
-#endif
-
 // ==========================================
-// 1. PAC & Memory Helpers
+// 1. Safe Memory & Metal Helpers
 // ==========================================
 static inline uintptr_t strip_pac(uint64_t ptr) {
     if ((ptr >> 40) != 0) {
@@ -22,13 +18,32 @@ static inline uintptr_t strip_pac(uint64_t ptr) {
     return (uintptr_t)ptr;
 }
 
-static inline void *sign_ptr_like(void *newPtr, void *slotAddr) {
-#if __has_feature(ptrauth_calls)
-    return ptrauth_sign_unauthenticated(newPtr, ptrauth_key_asia, 0);
-#else
-    (void)slotAddr;
-    return newPtr;
-#endif
+static BOOL is_address_writable(uintptr_t addr) {
+    if (addr < 0x100000000ULL) return NO;
+    vm_address_t region = (vm_address_t)addr;
+    vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info;
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object_name = MACH_PORT_NULL;
+    kern_return_t kr = vm_region_64(mach_task_self(),
+                                    &region,
+                                    &size,
+                                    VM_REGION_BASIC_INFO_64,
+                                    (vm_region_info_t)&info,
+                                    &count,
+                                    &object_name);
+    if (kr != KERN_SUCCESS) return NO;
+    return ((info.protection & VM_PROT_WRITE) != 0);
+}
+
+static BOOL safe_read_bytes(uintptr_t addr, void *buf, size_t size) {
+    if (addr < 0x100000000ULL || !buf || size == 0) return NO;
+    vm_size_t outSize = 0;
+    return (vm_read_overwrite(mach_task_self(),
+                              (vm_address_t)addr,
+                              (vm_size_t)size,
+                              (vm_address_t)buf,
+                              &outSize) == KERN_SUCCESS && outSize == size);
 }
 
 typedef id (*MTLCreateDeviceFn)(void);
@@ -42,12 +57,11 @@ static id get_metal_device(void) {
 }
 
 // ==========================================
-// 2. Mach-O __DATA / __DATA_CONST Symbol Rebinder (Jailed ESign Safe)
+// 2. Safe Writable __DATA Lazy Symbol Rebinder (Never Touches __DATA_CONST)
 // ==========================================
 static int hook_csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize) {
     (void)pid;
     if (ops == 0 && useraddr && usersize >= sizeof(uint32_t)) {
-        // CS_VALID | CS_SIGNED | CS_HARD | CS_KILL | CS_PLATFORM_BINARY
         *(uint32_t *)useraddr = 0x26000001;
     }
     return 0;
@@ -62,38 +76,7 @@ static const char *hook_dyld_get_image_name(uint32_t image_index) {
     return name;
 }
 
-static CFTypeRef hook_SecTaskCopyValueForEntitlement(void *task, CFStringRef entitlement, CFErrorRef *error) {
-    (void)task;
-    if (error) *error = NULL;
-    if (entitlement) {
-        NSString *ent = (__bridge NSString *)entitlement;
-        if ([ent isEqualToString:@"application-identifier"]) {
-            return CFBridgingRetain(@"9327524658.com.tencent.ig");
-        }
-        if ([ent isEqualToString:@"com.apple.developer.team-identifier"]) {
-            return CFBridgingRetain(@"9327524658");
-        }
-        if ([ent isEqualToString:@"get-task-allow"]) {
-            return kCFBooleanFalse;
-        }
-    }
-    return NULL;
-}
-
-static OSStatus hook_SecCodeCopySigningInformation(void *code, uint32_t flags, CFDictionaryRef *information) {
-    (void)code; (void)flags;
-    if (information) {
-        NSDictionary *info = @{
-            @"teamid": @"9327524658",
-            @"identifier": @"com.tencent.ig",
-            @"flags": @(0x10000)
-        };
-        *information = (CFDictionaryRef)CFBridgingRetain(info);
-    }
-    return 0; // errSecSuccess
-}
-
-static void rebind_meemo_imports(const struct mach_header_64 *header, intptr_t slide) {
+static void rebind_writable_lazy_symbols(const struct mach_header_64 *header, intptr_t slide) {
     if (!header || header->magic != MH_MAGIC_64) return;
 
     const struct segment_command_64 *linkedit_cmd = NULL;
@@ -105,9 +88,7 @@ static void rebind_meemo_imports(const struct mach_header_64 *header, intptr_t s
         const struct load_command *lc = (const struct load_command *)cur;
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, "__LINKEDIT") == 0) {
-                linkedit_cmd = seg;
-            }
+            if (strcmp(seg->segname, "__LINKEDIT") == 0) linkedit_cmd = seg;
         } else if (lc->cmd == LC_SYMTAB) {
             symtab_cmd = (const struct symtab_command *)lc;
         } else if (lc->cmd == LC_DYSYMTAB) {
@@ -128,17 +109,18 @@ static void rebind_meemo_imports(const struct mach_header_64 *header, intptr_t s
         const struct load_command *lc = (const struct load_command *)cur;
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            if (strcmp(seg->segname, "__DATA") == 0 || strcmp(seg->segname, "__DATA_CONST") == 0) {
+            // ONLY touch __DATA (strictly skip __DATA_CONST which is hardware read-only)
+            if (strcmp(seg->segname, "__DATA") == 0) {
                 const struct section_64 *secs = (const struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
                 for (uint32_t j = 0; j < seg->nsects; j++) {
-                    uint32_t type = secs[j].flags & SECTION_TYPE;
-                    if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+                    if ((secs[j].flags & SECTION_TYPE) != S_LAZY_SYMBOL_POINTERS) continue;
+
+                    uintptr_t tableAddr = (uintptr_t)slide + secs[j].addr;
+                    if (!is_address_writable(tableAddr)) continue;
 
                     uint32_t indirect_offset = secs[j].reserved1;
                     size_t count = (size_t)(secs[j].size / sizeof(void *));
-                    void **bindings = (void **)((uintptr_t)slide + secs[j].addr);
-
-                    vm_protect(mach_task_self(), (vm_address_t)bindings, (vm_size_t)secs[j].size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+                    void **bindings = (void **)tableAddr;
 
                     for (size_t k = 0; k < count; k++) {
                         uint32_t symtab_idx = indirect_symtab[indirect_offset + k];
@@ -151,16 +133,12 @@ static void rebind_meemo_imports(const struct mach_header_64 *header, intptr_t s
                         const char *sym_name = strtab + strx;
 
                         if (strcmp(sym_name, "_csops") == 0) {
-                            bindings[k] = sign_ptr_like((void *)hook_csops, &bindings[k]);
+                            bindings[k] = (void *)hook_csops;
                         } else if (strcmp(sym_name, "__dyld_get_image_name") == 0) {
                             if (!orig_dyld_get_image_name) {
                                 orig_dyld_get_image_name = (const char *(*)(uint32_t))strip_pac((uint64_t)(uintptr_t)bindings[k]);
                             }
-                            bindings[k] = sign_ptr_like((void *)hook_dyld_get_image_name, &bindings[k]);
-                        } else if (strcmp(sym_name, "_SecTaskCopyValueForEntitlement") == 0) {
-                            bindings[k] = sign_ptr_like((void *)hook_SecTaskCopyValueForEntitlement, &bindings[k]);
-                        } else if (strcmp(sym_name, "_SecCodeCopySigningInformation") == 0) {
-                            bindings[k] = sign_ptr_like((void *)hook_SecCodeCopySigningInformation, &bindings[k]);
+                            bindings[k] = (void *)hook_dyld_get_image_name;
                         }
                     }
                 }
@@ -171,43 +149,31 @@ static void rebind_meemo_imports(const struct mach_header_64 *header, intptr_t s
 }
 
 // ==========================================
-// 3. Solve Gate1 ASLR Math & Patch Text If Permitted
+// 3. Solve Gate1 ASLR Math & Host Flag in Writable __DATA
 // ==========================================
-static void unlock_binary_gates(uintptr_t base) {
+static void unlock_writable_data_gates(uintptr_t base) {
     if (!base) return;
 
-    // 1. Solve Gate1_LicenseCheck (0x124b080) ASLR-bound XOR seal in writable __DATA
-    // Assembly at +0x124b0a4..0xd4:
-    //   (*(uint64_t*)(base + 0x5e05f28) ^ *(uint64_t*)(base + 0x5e05f30)) == ((base + 0x5e05f28) ^ 0xa59c3e71d4826b0fULL)
-    uint8_t  *gate1Enable = (uint8_t  *)(base + 0x5e0a218);
-    uint64_t *sealKeyA    = (uint64_t *)(base + 0x5e05f28);
-    uint64_t *sealKeyB    = (uint64_t *)(base + 0x5e05f30);
+    uintptr_t addrEnable = base + 0x5e0a218;
+    uintptr_t addrKeyA   = base + 0x5e05f28;
+    uintptr_t addrKeyB   = base + 0x5e05f30;
+    uintptr_t addrHost   = base + 0x5e05f78;
 
-    uint64_t expectedXor = ((uintptr_t)sealKeyA) ^ 0xa59c3e71d4826b0fULL;
-    *sealKeyB = (*sealKeyA) ^ expectedXor;
-    *gate1Enable = 1;
-
-    // 2. Enable PostAuth_Helper host flag (+0x125ce1c: [0x5e05f78]) so "disabled by host" never fires
-    uint8_t *hostAllowed = (uint8_t *)(base + 0x5e05f78);
-    *hostAllowed = 1;
-
-    // 3. If TrollStore / Jailbreak / JIT allows __TEXT write, patch Gate1 & Gate3 directly to:
-    //    MOV W0, #1 (0x52800020) ; RET (0xd65f03c0)
-    //    On jailed ESign without JIT, vm_protect returns non-zero cleanly without crashing.
-    uintptr_t textTargets[2] = { base + 0x124b080, base + 0x1a7f68 };
-    for (int i = 0; i < 2; i++) {
-        uintptr_t page = textTargets[i] & ~0xFFFULL;
-        if (vm_protect(mach_task_self(), (vm_address_t)page, 0x1000, FALSE, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) == KERN_SUCCESS) {
-            uint32_t *code = (uint32_t *)textTargets[i];
-            code[0] = 0x52800020; // MOV W0, #1
-            code[1] = 0xd65f03c0; // RET
-            vm_protect(mach_task_self(), (vm_address_t)page, 0x1000, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-        }
+    if (is_address_writable(addrKeyA) && is_address_writable(addrKeyB)) {
+        uint64_t keyA = *(uint64_t *)addrKeyA;
+        uint64_t expectedXor = addrKeyA ^ 0xa59c3e71d4826b0fULL;
+        *(uint64_t *)addrKeyB = keyA ^ expectedXor;
+    }
+    if (is_address_writable(addrEnable)) {
+        *(uint8_t *)addrEnable = 1;
+    }
+    if (is_address_writable(addrHost)) {
+        *(uint8_t *)addrHost = 1;
     }
 }
 
 // ==========================================
-// 4. Objective-C Method Swizzling (100% Jailed Safe)
+// 4. Safe Objective-C Method Swizzling
 // ==========================================
 static void swizzle_instance_method(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
     if (!cls || !sel || !newImp) return;
@@ -219,7 +185,7 @@ static void swizzle_instance_method(Class cls, SEL sel, IMP newImp, IMP *outOrig
 
 static long long bypass_entitlement_state(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    return 2; // Authorized state
+    return 2;
 }
 
 static void bypass_noop_void(id self, SEL _cmd) {
@@ -237,7 +203,7 @@ static BOOL bypass_crv_step_lease(id self, SEL _cmd, id tk, uint32_t seq, uint64
     return YES;
 }
 
-// Prevent NVX_6E23C9 refresh from hiding floatingWindow on gate check
+// Keep floating icon window visible when NVX_6E23C9 refresh runs
 static void bypass_launcher_refresh(id self, SEL _cmd) {
     (void)_cmd;
     if ([self respondsToSelector:@selector(floatingWindow)]) {
@@ -250,29 +216,59 @@ static void bypass_launcher_refresh(id self, SEL _cmd) {
     }
 }
 
-// Start NVX_3F92E1 Metal render thread directly without hitting the gate branch at +0x1286154
-static void bypass_renderer_start(id self, SEL _cmd) {
-    (void)_cmd;
-    uint8_t *raw = (uint8_t *)(__bridge void *)self;
-    // +0xc = _running, +0xd = _stopRequested
-    if (raw[0xc] != 0) return;
-    raw[0xc] = 1;
-    raw[0xd] = 0;
+static IMP orig_renderer_start_imp = NULL;
+static SEL resolved_render_thread_sel = NULL;
 
-    NSThread *renderThread = [[NSThread alloc] initWithTarget:self
-                                                     selector:@selector(renderThreadEntry:)
-                                                       object:nil];
-    renderThread.name = @"com.admin.overlay.render";
-    renderThread.qualityOfService = NSQualityOfServiceUserInteractive;
-
-    if ([self respondsToSelector:@selector(setThread:)]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setThread:), renderThread);
+static SEL find_renderer_thread_selector(Class rendererCls) {
+    if (!rendererCls) return NULL;
+    unsigned int mc = 0;
+    Method *ms = class_copyMethodList(rendererCls, &mc);
+    SEL found = NULL;
+    for (unsigned int i = 0; i < mc; i++) {
+        SEL s = method_getName(ms[i]);
+        const char *name = sel_getName(s);
+        const char *enc = method_getTypeEncoding(ms[i]);
+        if (!name || !enc) continue;
+        // Thread entry signature is void (id self, SEL _cmd, id arg) -> "v24@0:8@16"
+        if (strcmp(enc, "v24@0:8@16") == 0) {
+            if (strncmp(name, "set", 3) != 0 && strcmp(name, "tick:") != 0) {
+                found = s;
+                break;
+            }
+        }
     }
-    [renderThread start];
+    if (ms) free(ms);
+    return found;
+}
+
+static void bypass_renderer_start(id self, SEL _cmd) {
+    if (!resolved_render_thread_sel) {
+        resolved_render_thread_sel = find_renderer_thread_selector(object_getClass(self));
+    }
+    if (resolved_render_thread_sel && [self respondsToSelector:resolved_render_thread_sel]) {
+        uint8_t *raw = (uint8_t *)(__bridge void *)self;
+        if (raw[0xc] != 0) return;
+        raw[0xc] = 1;
+        raw[0xd] = 0;
+
+        NSThread *renderThread = [[NSThread alloc] initWithTarget:self
+                                                         selector:resolved_render_thread_sel
+                                                           object:nil];
+        renderThread.name = @"com.admin.overlay.render";
+        renderThread.qualityOfService = NSQualityOfServiceUserInteractive;
+
+        if ([self respondsToSelector:@selector(setThread:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setThread:), renderThread);
+        }
+        [renderThread start];
+        return;
+    }
+    if (orig_renderer_start_imp) {
+        ((void (*)(id, SEL))orig_renderer_start_imp)(self, _cmd);
+    }
 }
 
 static void apply_objc_bypasses(void) {
-    // Disarm runtime observers/guards
     Class guardCls = objc_getClass("NVX_54A8B1");
     if (guardCls && [guardCls respondsToSelector:@selector(disarm)]) {
         ((void (*)(id, SEL))objc_msgSend)(guardCls, @selector(disarm));
@@ -318,12 +314,44 @@ static void apply_objc_bypasses(void) {
 
     Class rendererCls = objc_getClass("NVX_3F92E1");
     if (rendererCls) {
-        swizzle_instance_method(rendererCls, @selector(start), (IMP)bypass_renderer_start, NULL);
+        swizzle_instance_method(rendererCls, @selector(start), (IMP)bypass_renderer_start, &orig_renderer_start_imp);
     }
 }
 
 // ==========================================
-// 5. Status Toast Pill (Auto-Dismisses in 4s)
+// 5. Silent Gate3 Tail Tracer (Only If Gate3 Still Returns 0)
+// ==========================================
+static void trace_gate3_if_needed(uintptr_t base, uint32_t g3Result) {
+    if (!base || g3Result != 0) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        NSMutableString *log = [NSMutableString stringWithString:@"=== GATE3 TAIL CALLS ===\n"];
+        for (uintptr_t off = 0x1a83e8; off < 0x1a8b50; off += 4) {
+            uint32_t insn = 0;
+            if (!safe_read_bytes(base + off, &insn, 4)) break;
+            if ((insn & 0xFC000000) == 0x94000000) {
+                int64_t imm = insn & 0x03FFFFFF;
+                if (imm & 0x02000000) imm |= ~0x03FFFFFFULL;
+                uintptr_t tgt = base + off + (uint64_t)(imm << 2);
+                Dl_info info;
+                if (dladdr((void *)tgt, &info) && info.dli_sname) {
+                    [log appendFormat:@"+0x%lx -> %s\n", (unsigned long)off, info.dli_sname];
+                } else {
+                    [log appendFormat:@"+0x%lx -> 0x%lx\n", (unsigned long)off, (unsigned long)(tgt - base)];
+                }
+            }
+        }
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docs) {
+            [log writeToFile:[docs stringByAppendingPathComponent:@"meemo_g3_calls.txt"]
+                  atomically:YES
+                    encoding:NSUTF8StringEncoding
+                       error:nil];
+        }
+    });
+}
+
+// ==========================================
+// 6. Status Toast Pill (Auto-Dismisses in 4s)
 // ==========================================
 static void show_status_toast(NSString *msg) {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -368,7 +396,7 @@ static void show_status_toast(NSString *msg) {
 }
 
 // ==========================================
-// 6. Window Manager & Direct Runtime Mount
+// 7. Window Manager & Direct Runtime Mount
 // ==========================================
 static UIWindow *suppress_login_and_get_game_window(UIWindowScene **outScene) {
     Class floatingWinCls = objc_getClass("NVX_1A59E7");
@@ -386,7 +414,6 @@ static UIWindow *suppress_login_and_get_game_window(UIWindowScene **outScene) {
                 win.hidden = NO;
                 continue;
             }
-            // Suppress MeemoApp login window at windowLevel = 2080.0
             if (win.windowLevel >= 2000.0 && win.windowLevel < 9000000.0) {
                 win.hidden = YES;
                 win.alpha = 0.0;
@@ -408,29 +435,47 @@ static UIWindow *suppress_login_and_get_game_window(UIWindowScene **outScene) {
     return gameWindow;
 }
 
-static void launch_mod_runtime(uintptr_t base) {
+static void launch_mod_runtime(void) {
+    uintptr_t meemoBase = 0;
+    const struct mach_header_64 *meemoHeader = NULL;
+    intptr_t meemoSlide = 0;
+
+    uint32_t imgCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imgCount; i++) {
+        const char *name = _dyld_get_image_name(i);
+        if (name && strstr(name, "MeemoApp")) {
+            meemoHeader = (const struct mach_header_64 *)_dyld_get_image_header(i);
+            meemoSlide = _dyld_get_image_vmaddr_slide(i);
+            meemoBase = (uintptr_t)meemoHeader;
+            break;
+        }
+    }
+
+    if (meemoHeader) {
+        rebind_writable_lazy_symbols(meemoHeader, meemoSlide);
+        unlock_writable_data_gates(meemoBase);
+    }
+    apply_objc_bypasses();
+
     UIWindowScene *activeScene = nil;
     UIWindow *gameWindow = suppress_login_and_get_game_window(&activeScene);
     if (!gameWindow) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            launch_mod_runtime(base);
+            launch_mod_runtime();
         });
         return;
     }
 
     // Load config store & enable overlay master toggle (+0xfc)
     Class storeCls = objc_getClass("NVX_D931B5");
-    id configStore = nil;
-    const void *configPtr = NULL;
     if (storeCls && [storeCls respondsToSelector:@selector(sharedStore)]) {
-        configStore = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(sharedStore));
+        id configStore = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(sharedStore));
         if (configStore) {
             if ([configStore respondsToSelector:@selector(loadFromDefaults)]) {
                 ((void (*)(id, SEL))objc_msgSend)(configStore, @selector(loadFromDefaults));
             }
             uint8_t *rawStore = (uint8_t *)(__bridge void *)configStore;
-            rawStore[0xfc] = 1; // enableOverlay = YES
-            configPtr = (const void *)(rawStore + 0xc);
+            rawStore[0xfc] = 1;
         }
     }
 
@@ -464,7 +509,6 @@ static void launch_mod_runtime(uintptr_t base) {
         CGRect bounds = gameWindow.bounds;
         if (CGRectIsEmpty(bounds)) bounds = [UIScreen mainScreen].bounds;
 
-        // 1. Anti-screenshot secure container
         UIView *secureView = nil;
         if (secureViewCls) {
             secureView = ((id (*)(id, SEL, CGRect))objc_msgSend)([secureViewCls alloc], @selector(initWithFrame:), bounds);
@@ -477,7 +521,6 @@ static void launch_mod_runtime(uintptr_t base) {
             [gameWindow bringSubviewToFront:secureView];
         }
 
-        // 2. Transparent Metal overlay canvas
         UIView *metalView = nil;
         if (metalViewCls) {
             metalView = ((id (*)(id, SEL, CGRect))objc_msgSend)([metalViewCls alloc], @selector(initWithFrame:), bounds);
@@ -493,7 +536,6 @@ static void launch_mod_runtime(uintptr_t base) {
             [host ?: gameWindow addSubview:metalView];
         }
 
-        // 3. Metal + ImGui renderer (uses our swizzled -start to launch render thread cleanly)
         id renderer = nil;
         id mtlDevice = get_metal_device();
         if (rendererCls && metalView && mtlDevice) {
@@ -520,7 +562,6 @@ static void launch_mod_runtime(uintptr_t base) {
             }
         }
 
-        // 4. Floating icon launcher (calls buildFloatingHierarchyInScene: directly -> 0 gate checks!)
         id launcher = nil;
         if (launcherCls) {
             launcher = [[launcherCls alloc] init];
@@ -572,7 +613,6 @@ static void launch_mod_runtime(uintptr_t base) {
             }
         }
 
-        // 5. Bind instances to bootstrap singleton
         if (bootstrap) {
             if (secureView && [bootstrap respondsToSelector:@selector(setOverlaySecureView:)]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(bootstrap, @selector(setOverlaySecureView:), secureView);
@@ -594,7 +634,6 @@ static void launch_mod_runtime(uintptr_t base) {
             }
         }
 
-        // 6. Initialize top HUD pill
         if (hudCls) {
             if ([hudCls respondsToSelector:@selector(setSecure:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(hudCls, @selector(setSecure:), YES);
@@ -609,54 +648,31 @@ static void launch_mod_runtime(uintptr_t base) {
                 ((void (*)(id, SEL))objc_msgSend)(hudCls, @selector(bringToFront));
             }
         }
-        (void)configPtr;
     }
 
-    // Check live Gate1 & Gate3 results to confirm unlock status on toast
     uint32_t g1 = 0, g3 = 0;
-    if (base) {
+    if (meemoBase) {
         typedef uint32_t (*GateFn)(void);
-        g1 = ((GateFn)(base + 0x124b080))();
-        g3 = ((GateFn)(base + 0x1a7f68))();
+        g1 = ((GateFn)(meemoBase + 0x124b080))();
+        g3 = ((GateFn)(meemoBase + 0x1a7f68))();
     }
-    show_status_toast([NSString stringWithFormat:@"Meemo Full Bypass Active [G1:%u G3:%u]", g1, g3]);
+    show_status_toast([NSString stringWithFormat:@"Meemo Bypass Active [G1:%u G3:%u]", g1, g3]);
+    trace_gate3_if_needed(meemoBase, g3);
 
-    // Keep login blocker suppressed & floating icon visible
     [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
         suppress_login_and_get_game_window(NULL);
     }];
 }
 
 // ==========================================
-// 7. Entry Point
+// 8. Entry Point
 // ==========================================
 __attribute__((constructor))
-static void init_meemo_complete_bypass(void) {
+static void init_meemo_safe_bypass(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        uintptr_t meemoBase = 0;
-        const struct mach_header_64 *meemoHeader = NULL;
-        intptr_t meemoSlide = 0;
-
-        uint32_t imgCount = _dyld_image_count();
-        for (uint32_t i = 0; i < imgCount; i++) {
-            const char *name = _dyld_get_image_name(i);
-            if (name && strstr(name, "MeemoApp")) {
-                meemoHeader = (const struct mach_header_64 *)_dyld_get_image_header(i);
-                meemoSlide = _dyld_get_image_vmaddr_slide(i);
-                meemoBase = (uintptr_t)meemoHeader;
-                break;
-            }
-        }
-
-        if (meemoHeader) {
-            rebind_meemo_imports(meemoHeader, meemoSlide);
-            unlock_binary_gates(meemoBase);
-        }
-        apply_objc_bypasses();
-
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            launch_mod_runtime(meemoBase);
+            launch_mod_runtime();
         });
     });
 }
