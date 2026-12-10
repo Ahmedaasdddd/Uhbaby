@@ -21,7 +21,86 @@
 #import <stdlib.h>
 
 // ==========================================
-// 1. Passthrough Window & Floating Console UI
+// 1. Noise Filter Helpers
+// ==========================================
+static void *g_self_image_base = NULL;
+
+static bool is_ignored_library(const char *fname) {
+    if (!fname) return true;
+    const char *ignored[] = {
+        "libsystem", "CoreFoundation", "Foundation", "UIKit", "CFNetwork",
+        "Security", "libobjc", "libdispatch", "dyld", "GraphicsServices",
+        "QuartzCore", "CoreGraphics", "AntiVPN",
+        "AdjustSdk", "AdjustSigSdk", "Firebase", "GCloud", "CrashSight",
+        "TDataMaster", "Midas", "APM", "Beacon", "Bugly"
+    };
+    size_t count = sizeof(ignored) / sizeof(ignored[0]);
+    for (size_t i = 0; i < count; i++) {
+        if (strcasestr(fname, ignored[i]) != NULL) return true;
+    }
+    return false;
+}
+
+static bool is_caller_from_noise_sdk(void) {
+    void *callstack[10];
+    int frames = backtrace(callstack, 10);
+    for (int i = 2; i < frames; i++) {
+        Dl_info info;
+        if (dladdr(callstack[i], &info) && info.dli_fname) {
+            const char *fname = strrchr(info.dli_fname, '/');
+            fname = fname ? fname + 1 : info.dli_fname;
+            if (strcasestr(fname, "AdjustSdk") != NULL ||
+                strcasestr(fname, "AdjustSigSdk") != NULL ||
+                strcasestr(fname, "Firebase") != NULL ||
+                strcasestr(fname, "GCloud") != NULL ||
+                strcasestr(fname, "CrashSight") != NULL ||
+                strcasestr(fname, "TDataMaster") != NULL) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool is_noise_url(NSString *urlStr) {
+    if (!urlStr || urlStr.length == 0) return true;
+    NSString *lower = urlStr.lowercaseString;
+    if ([lower containsString:@"127.0.0.1"] ||
+        [lower containsString:@"localhost"] ||
+        [lower containsString:@"adjust.com"] ||
+        [lower containsString:@"adjust.net.in"] ||
+        [lower containsString:@"googleapis.com"] ||
+        [lower containsString:@"firebase"] ||
+        [lower containsString:@"crashlytics"] ||
+        [lower containsString:@"gcloud"] ||
+        [lower containsString:@"tencent"] ||
+        [lower containsString:@"qq.com"] ||
+        [lower containsString:@"apple.com"]) {
+        return true;
+    }
+    return false;
+}
+
+static NSString *capture_caller_offsets(void) {
+    void *callstack[14];
+    int frames = backtrace(callstack, 14);
+    NSMutableString *trace = [NSMutableString string];
+    for (int i = 2; i < frames; i++) {
+        Dl_info info;
+        if (dladdr(callstack[i], &info) && info.dli_fname) {
+            if (g_self_image_base && info.dli_fbase == g_self_image_base) continue;
+            const char *fname = strrchr(info.dli_fname, '/');
+            fname = fname ? fname + 1 : info.dli_fname;
+            if (is_ignored_library(fname)) continue;
+            uintptr_t offset = (uintptr_t)callstack[i] - (uintptr_t)info.dli_fbase;
+            [trace appendFormat:@"  -> %s + 0x%lx\n", fname, (unsigned long)offset];
+        }
+    }
+    return trace;
+}
+
+// ==========================================
+// 2. Top-Most Passthrough Console & File Logger
 // ==========================================
 @interface RadarPassthroughWindow : UIWindow
 @end
@@ -42,8 +121,9 @@
 @property (nonatomic, strong) UIView *containerView;
 @property (nonatomic, strong) UIButton *toggleBtn;
 @property (nonatomic, assign) BOOL isExpanded;
+@property (nonatomic, strong) NSTimer *topGuardTimer;
 + (instancetype)shared;
-- (void)log:(NSString *)msg;
+- (void)log:(NSString *)msg autoCopy:(BOOL)autoCopy;
 @end
 
 @implementation StealthConsoleManager
@@ -55,6 +135,27 @@
         inst = [[StealthConsoleManager alloc] init];
     });
     return inst;
+}
+
+- (NSString *)logFilePath {
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
+    return [docsDir stringByAppendingPathComponent:@"radar_log.txt"];
+}
+
+- (void)appendToFile:(NSString *)line {
+    @try {
+        NSString *path = [self logFilePath];
+        NSData *data = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
+            [data writeToFile:path atomically:YES];
+        } else {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        }
+    } @catch (NSException *e) {}
 }
 
 - (void)setupUI {
@@ -80,7 +181,9 @@
     } else {
         self.consoleWindow = [[RadarPassthroughWindow alloc] initWithFrame:screenBounds];
     }
-    self.consoleWindow.windowLevel = UIWindowLevelAlert + 500;
+
+    // Ultra-high windowLevel so it stays ABOVE all Mod Menu overlays
+    self.consoleWindow.windowLevel = 10000000.0;
     self.consoleWindow.backgroundColor = [UIColor clearColor];
     self.consoleWindow.userInteractionEnabled = YES;
 
@@ -88,15 +191,15 @@
     vc.view.backgroundColor = [UIColor clearColor];
     self.consoleWindow.rootViewController = vc;
 
-    UIColor *accentCyan = [UIColor colorWithRed:0.0 green:0.85 blue:1.0 alpha:1.0];
+    UIColor *accentCyan = [UIColor colorWithRed:0.0 green:0.95 blue:1.0 alpha:1.0];
 
     self.toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.toggleBtn.frame = CGRectMake(20, 45, 95, 32);
-    self.toggleBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.85];
+    self.toggleBtn.frame = CGRectMake(16, 42, 105, 32);
+    self.toggleBtn.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.09 alpha:0.98];
     self.toggleBtn.layer.cornerRadius = 8;
-    self.toggleBtn.layer.borderWidth = 1.2;
+    self.toggleBtn.layer.borderWidth = 1.5;
     self.toggleBtn.layer.borderColor = accentCyan.CGColor;
-    [self.toggleBtn setTitle:@"RADAR [ON]" forState:UIControlStateNormal];
+    [self.toggleBtn setTitle:@"RADAR [TOP]" forState:UIControlStateNormal];
     [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
     self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
@@ -104,21 +207,22 @@
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
     [self.toggleBtn addGestureRecognizer:pan];
 
-    CGFloat w = MIN(screenBounds.size.width - 40, 460);
-    CGFloat h = 230;
-    self.containerView = [[UIView alloc] initWithFrame:CGRectMake(20, 82, w, h)];
-    self.containerView.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.10 alpha:0.92];
+    CGFloat w = MIN(screenBounds.size.width - 32, 460);
+    CGFloat h = 210;
+    self.containerView = [[UIView alloc] initWithFrame:CGRectMake(16, 78, w, h)];
+    self.containerView.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.97];
     self.containerView.layer.cornerRadius = 10;
-    self.containerView.layer.borderWidth = 1.0;
+    self.containerView.layer.borderWidth = 1.5;
     self.containerView.layer.borderColor = accentCyan.CGColor;
     self.containerView.hidden = NO;
     self.isExpanded = YES;
 
     UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    copyBtn.frame = CGRectMake(w - 115, 6, 50, 24);
-    copyBtn.backgroundColor = [UIColor systemBlueColor];
+    copyBtn.frame = CGRectMake(w - 115, 6, 52, 24);
+    copyBtn.backgroundColor = [UIColor systemGreenColor];
     copyBtn.layer.cornerRadius = 5;
     [copyBtn setTitle:@"Copy" forState:UIControlStateNormal];
+    [copyBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
     copyBtn.titleLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
     [copyBtn addTarget:self action:@selector(copyLogs) forControlEvents:UIControlEventTouchUpInside];
 
@@ -131,16 +235,16 @@
     [clearBtn addTarget:self action:@selector(clearLogs) forControlEvents:UIControlEventTouchUpInside];
 
     UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 130, 24)];
-    titleLbl.text = @"MEMORY & SOCKET RADAR";
+    titleLbl.text = @"CLEAN RADAR (AUTO-COPY)";
     titleLbl.textColor = [UIColor systemGreenColor];
     titleLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
 
     self.logView = [[UITextView alloc] initWithFrame:CGRectMake(8, 34, w - 16, h - 42)];
     self.logView.backgroundColor = [UIColor clearColor];
     self.logView.textColor = [UIColor whiteColor];
-    self.logView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    self.logView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
     self.logView.editable = NO;
-    self.logView.text = @"[*] Radar Armed. Waiting for calls...\n";
+    self.logView.text = @"[*] Clean Radar Ready. Noise Filtered.\n";
 
     [self.containerView addSubview:titleLbl];
     [self.containerView addSubview:copyBtn];
@@ -150,6 +254,16 @@
     [vc.view addSubview:self.toggleBtn];
     [vc.view addSubview:self.containerView];
     self.consoleWindow.hidden = NO;
+
+    // Keep window above any newly created Mod Menu windows without stealing keyboard focus
+    self.topGuardTimer = [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
+        if (self.consoleWindow) {
+            self.consoleWindow.windowLevel = 10000000.0;
+            self.consoleWindow.hidden = NO;
+            [self.consoleWindow.rootViewController.view bringSubviewToFront:self.containerView];
+            [self.consoleWindow.rootViewController.view bringSubviewToFront:self.toggleBtn];
+        }
+    }];
 }
 
 - (void)toggleConsole {
@@ -167,22 +281,26 @@
 
 - (void)copyLogs {
     [UIPasteboard generalPasteboard].string = self.logView.text ?: @"";
-    [self log:@"[+] Copied logs to clipboard!"];
+    [self log:@"[+] Copied to Clipboard!" autoCopy:NO];
 }
 
 - (void)clearLogs {
     self.logView.text = @"";
 }
 
-- (void)log:(NSString *)msg {
+- (void)log:(NSString *)msg autoCopy:(BOOL)autoCopy {
     if (!msg) return;
+    [self appendToFile:msg];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!self.consoleWindow) [self setupUI];
         NSString *current = self.logView.text ?: @"";
-        if (current.length > 12000) {
-            current = [current substringFromIndex:current.length - 6000];
+        if (current.length > 10000) {
+            current = [current substringFromIndex:current.length - 5000];
         }
         self.logView.text = [current stringByAppendingFormat:@"%@\n", msg];
+        if (autoCopy) {
+            [UIPasteboard generalPasteboard].string = self.logView.text;
+        }
         if (self.logView.text.length > 0) {
             NSRange bottom = NSMakeRange(self.logView.text.length - 1, 1);
             [self.logView scrollRangeToVisible:bottom];
@@ -191,35 +309,6 @@
 }
 
 @end
-
-// ==========================================
-// 2. Call-Stack & Memory Offset Tracer
-// ==========================================
-static void *g_self_image_base = NULL;
-
-static NSString *capture_caller_offsets(void) {
-    void *callstack[12];
-    int frames = backtrace(callstack, 12);
-    NSMutableString *trace = [NSMutableString string];
-    for (int i = 2; i < frames; i++) {
-        Dl_info info;
-        if (dladdr(callstack[i], &info) && info.dli_fname) {
-            if (g_self_image_base && info.dli_fbase == g_self_image_base) continue;
-            const char *fname = strrchr(info.dli_fname, '/');
-            fname = fname ? fname + 1 : info.dli_fname;
-            if (strncmp(fname, "libsystem", 9) == 0 ||
-                strncmp(fname, "CoreFoundation", 14) == 0 ||
-                strncmp(fname, "Foundation", 10) == 0 ||
-                strncmp(fname, "UIKit", 5) == 0 ||
-                strstr(fname, "AntiVPN") != NULL) {
-                continue;
-            }
-            uintptr_t offset = (uintptr_t)callstack[i] - (uintptr_t)info.dli_fbase;
-            [trace appendFormat:@"  -> %s + 0x%lx\n", fname, (unsigned long)offset];
-        }
-    }
-    return trace;
-}
 
 // ==========================================
 // 3. Mach-O Symbol Rebinder (fishhook core)
@@ -260,7 +349,8 @@ static bool should_skip_image(const struct mach_header *header, const char *path
     if (strncmp(path, "/System/", 8) == 0 || strncmp(path, "/usr/lib/", 9) == 0) return true;
     if (strcasestr(path, "anogs") != NULL ||
         strcasestr(path, "tersafe") != NULL ||
-        strcasestr(path, "AntiVPN") != NULL) {
+        strcasestr(path, "AntiVPN") != NULL ||
+        strcasestr(path, "Adjust") != NULL) {
         return true;
     }
     return false;
@@ -396,12 +486,12 @@ static int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) 
 }
 
 // ==========================================
-// 4. Socket, VPN, Proxy, SSL & Stealth Hooks
+// 4. Clean Hooks (DNS, Sockets, SSL, VPN)
 // ==========================================
 static int (*orig_getaddrinfo)(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res);
 static int (*orig_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
-static ssize_t (*orig_send)(int sockfd, const void *buf, size_t len, int flags);
-static ssize_t (*orig_recv)(int sockfd, void *buf, size_t len, int flags);
+static OSStatus (*orig_SSLWrite)(void *context, const void *data, size_t dataLength, size_t *processed);
+static OSStatus (*orig_SSLRead)(void *context, void *data, size_t dataLength, size_t *processed);
 static int (*orig_getifaddrs)(struct ifaddrs **ifap);
 static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void);
 static CFArrayRef (*orig_CFNetworkCopyProxiesForURL)(CFURLRef url, CFDictionaryRef proxySettings);
@@ -497,70 +587,121 @@ static bool hooked_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *erro
 }
 
 static OSStatus hooked_SecTrustEvaluate(SecTrustRef trust, uint32_t *result) {
-    if (result) *result = 1; // kSecTrustResultProceed
+    if (result) *result = 1;
     return errSecSuccess;
 }
 
 static int hooked_getaddrinfo(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res) {
-    if (hostname) {
-        NSString *trace = capture_caller_offsets();
-        [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[DNS] %s:%s\n%@",
-                                             hostname, servname ? servname : "0", trace]];
+    if (hostname && !is_caller_from_noise_sdk()) {
+        NSString *host = [NSString stringWithUTF8String:hostname];
+        if (!is_noise_url(host)) {
+            NSString *trace = capture_caller_offsets();
+            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[DNS] %s:%s\n%@",
+                                                 hostname, servname ? servname : "0", trace] autoCopy:YES];
+        }
     }
     return orig_getaddrinfo ? orig_getaddrinfo(hostname, servname, hints, res) : -1;
 }
 
 static int hooked_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
-    if (addr && addr->sa_family == AF_INET) {
+    if (addr && addr->sa_family == AF_INET && !is_caller_from_noise_sdk()) {
         struct sockaddr_in *sin = (struct sockaddr_in *)addr;
         char ip[INET_ADDRSTRLEN];
         inet_ntop(AF_INET, &(sin->sin_addr), ip, INET_ADDRSTRLEN);
-        int port = ntohs(sin->sin_port);
-        NSString *trace = capture_caller_offsets();
-        [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[CONNECT] %s:%d\n%@", ip, port, trace]];
+        // Skip local loopback (127.0.0.1) noise
+        if (strncmp(ip, "127.", 4) != 0 && strcmp(ip, "0.0.0.0") != 0) {
+            int port = ntohs(sin->sin_port);
+            NSString *trace = capture_caller_offsets();
+            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[CONNECT] %s:%d\n%@", ip, port, trace] autoCopy:YES];
+        }
     }
     return orig_connect ? orig_connect(sockfd, addr, addrlen) : -1;
 }
 
-static NSString *extract_readable_preview(const void *buf, size_t len) {
-    if (!buf || len == 0) return @"";
-    size_t maxLen = MIN(len, 220);
-    NSMutableString *out = [NSMutableString string];
-    const uint8_t *bytes = (const uint8_t *)buf;
-    for (size_t i = 0; i < maxLen; i++) {
-        uint8_t c = bytes[i];
-        if (c >= 32 && c <= 126) {
-            [out appendFormat:@"%c", c];
-        } else if (c == '\r' || c == '\n') {
-            [out appendString:@" "];
-        } else {
-            [out appendString:@"."];
+static OSStatus hooked_SSLWrite(void *context, const void *data, size_t dataLength, size_t *processed) {
+    if (data && dataLength > 0 && !is_caller_from_noise_sdk()) {
+        NSString *str = [[NSString alloc] initWithBytes:data length:MIN(dataLength, 600) encoding:NSUTF8StringEncoding];
+        if (str && !is_noise_url(str)) {
+            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[SSL WRITE]\n%@", str] autoCopy:YES];
         }
     }
-    return out;
+    return orig_SSLWrite ? orig_SSLWrite(context, data, dataLength, processed) : -1;
 }
 
-static ssize_t hooked_send(int sockfd, const void *buf, size_t len, int flags) {
-    if (buf && len > 0) {
-        NSString *preview = extract_readable_preview(buf, len);
-        [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[SEND %zuB] %@", len, preview]];
+static OSStatus hooked_SSLRead(void *context, void *data, size_t dataLength, size_t *processed) {
+    if (!orig_SSLRead) return -1;
+    OSStatus st = orig_SSLRead(context, data, dataLength, processed);
+    if (processed && *processed > 0 && data && !is_caller_from_noise_sdk()) {
+        NSString *str = [[NSString alloc] initWithBytes:data length:MIN(*processed, 600) encoding:NSUTF8StringEncoding];
+        if (str && !is_noise_url(str)) {
+            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[SSL READ]\n%@", str] autoCopy:YES];
+        }
     }
-    return orig_send ? orig_send(sockfd, buf, len, flags) : -1;
-}
-
-static ssize_t hooked_recv(int sockfd, void *buf, size_t len, int flags) {
-    if (!orig_recv) return -1;
-    ssize_t ret = orig_recv(sockfd, buf, len, flags);
-    if (ret > 0 && buf) {
-        NSString *preview = extract_readable_preview(buf, (size_t)ret);
-        [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[RECV %zdB] %@", ret, preview]];
-    }
-    return ret;
+    return st;
 }
 
 // ==========================================
-// 5. Text Trigger Hook (Catch Error String)
+// 5. Decrypted HTTPS, JSON & Error String Swizzles
 // ==========================================
+@implementation NSURLSession (RadarNetCapture)
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = [NSURLSession class];
+        Method m1 = class_getInstanceMethod(cls, @selector(dataTaskWithRequest:completionHandler:));
+        Method s1 = class_getInstanceMethod(cls, @selector(radar_dataTaskWithRequest:completionHandler:));
+        if (m1 && s1) method_exchangeImplementations(m1, s1);
+
+        Method m2 = class_getInstanceMethod(cls, @selector(dataTaskWithURL:completionHandler:));
+        Method s2 = class_getInstanceMethod(cls, @selector(radar_dataTaskWithURL:completionHandler:));
+        if (m2 && s2) method_exchangeImplementations(m2, s2);
+    });
+}
+
+- (NSURLSessionDataTask *)radar_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    NSString *urlStr = request.URL.absoluteString ?: @"";
+    if (!is_noise_url(urlStr) && !is_caller_from_noise_sdk()) {
+        NSString *method = request.HTTPMethod ?: @"GET";
+        NSString *bodyStr = request.HTTPBody ? [[NSString alloc] initWithData:request.HTTPBody encoding:NSUTF8StringEncoding] : @"";
+        NSString *trace = capture_caller_offsets();
+        [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[HTTPS %@] %@\nBody: %@\n%@",
+                                             method, urlStr, bodyStr ?: @"", trace] autoCopy:YES];
+    }
+    if (!completionHandler) {
+        return [self radar_dataTaskWithRequest:request completionHandler:nil];
+    }
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (!is_noise_url(urlStr)) {
+            NSString *respStr = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[HTTPS RESP] %@\nErr: %@\nData: %@",
+                                                 urlStr, error.localizedDescription ?: @"none", respStr ?: @""] autoCopy:YES];
+        }
+        completionHandler(data, response, error);
+    };
+    return [self radar_dataTaskWithRequest:request completionHandler:wrapped];
+}
+
+- (NSURLSessionDataTask *)radar_dataTaskWithURL:(NSURL *)url completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
+    NSString *urlStr = url.absoluteString ?: @"";
+    if (!is_noise_url(urlStr) && !is_caller_from_noise_sdk()) {
+        NSString *trace = capture_caller_offsets();
+        [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[HTTPS GET] %@\n%@", urlStr, trace] autoCopy:YES];
+    }
+    if (!completionHandler) {
+        return [self radar_dataTaskWithURL:url completionHandler:nil];
+    }
+    void (^wrapped)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (!is_noise_url(urlStr)) {
+            NSString *respStr = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
+            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[HTTPS RESP] %@\nData: %@",
+                                                 urlStr, respStr ?: @""] autoCopy:YES];
+        }
+        completionHandler(data, response, error);
+    };
+    return [self radar_dataTaskWithURL:url completionHandler:wrapped];
+}
+@end
+
 @implementation NSString (RadarTrigger)
 + (void)load {
     static dispatch_once_t onceToken;
@@ -577,10 +718,15 @@ static ssize_t hooked_recv(int sockfd, void *buf, size_t len, int flags) {
     if (nullTerminatedCString) {
         if (strstr(nullTerminatedCString, "Network verification") != NULL ||
             strstr(nullTerminatedCString, "Invalid key") != NULL ||
-            strstr(nullTerminatedCString, "License required") != NULL) {
-            NSString *trace = capture_caller_offsets();
-            [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[ALERT TRIGGER] \"%s\"\n%@",
-                                                 nullTerminatedCString, trace]];
+            strstr(nullTerminatedCString, "License required") != NULL ||
+            strstr(nullTerminatedCString, "http://") != NULL ||
+            strstr(nullTerminatedCString, "https://") != NULL) {
+            NSString *s = [self radar_stringWithUTF8String:nullTerminatedCString];
+            if (s && !is_noise_url(s) && !is_caller_from_noise_sdk()) {
+                NSString *trace = capture_caller_offsets();
+                [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[STR TRIGGER] \"%@\"\n%@", s, trace] autoCopy:YES];
+            }
+            return s;
         }
     }
     return [self radar_stringWithUTF8String:nullTerminatedCString];
@@ -601,8 +747,8 @@ static void init_radar_console(void) {
 
         orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
         orig_connect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect");
-        orig_send = (ssize_t (*)(int, const void *, size_t, int))dlsym(RTLD_DEFAULT, "send");
-        orig_recv = (ssize_t (*)(int, void *, size_t, int))dlsym(RTLD_DEFAULT, "recv");
+        orig_SSLWrite = (OSStatus (*)(void *, const void *, size_t, size_t *))dlsym(RTLD_DEFAULT, "SSLWrite");
+        orig_SSLRead = (OSStatus (*)(void *, void *, size_t, size_t *))dlsym(RTLD_DEFAULT, "SSLRead");
         orig_getifaddrs = (int (*)(struct ifaddrs **))dlsym(RTLD_DEFAULT, "getifaddrs");
         orig_CFNetworkCopySystemProxySettings = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
         orig_CFNetworkCopyProxiesForURL = (CFArrayRef (*)(CFURLRef, CFDictionaryRef))dlsym(RTLD_DEFAULT, "CFNetworkCopyProxiesForURL");
@@ -615,8 +761,8 @@ static void init_radar_console(void) {
         struct rebinding rebindings[] = {
             {"getaddrinfo", (void *)hooked_getaddrinfo, (void **)&orig_getaddrinfo},
             {"connect", (void *)hooked_connect, (void **)&orig_connect},
-            {"send", (void *)hooked_send, (void **)&orig_send},
-            {"recv", (void *)hooked_recv, (void **)&orig_recv},
+            {"SSLWrite", (void *)hooked_SSLWrite, (void **)&orig_SSLWrite},
+            {"SSLRead", (void *)hooked_SSLRead, (void **)&orig_SSLRead},
             {"getifaddrs", (void *)hooked_getifaddrs, (void **)&orig_getifaddrs},
             {"CFNetworkCopySystemProxySettings", (void *)hooked_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings},
             {"CFNetworkCopyProxiesForURL", (void *)hooked_CFNetworkCopyProxiesForURL, (void **)&orig_CFNetworkCopyProxiesForURL},
@@ -628,7 +774,7 @@ static void init_radar_console(void) {
         };
         rebind_symbols(rebindings, 12);
 
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[StealthConsoleManager shared] setupUI];
         });
     });
