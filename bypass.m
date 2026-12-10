@@ -1,11 +1,16 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CFNetwork/CFNetwork.h>
+#import <SystemConfiguration/SystemConfiguration.h>
+#import <Security/Security.h>
 #import <objc/runtime.h>
 #import <sys/socket.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
 #import <netdb.h>
+#import <ifaddrs.h>
 #import <execinfo.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
@@ -16,10 +21,23 @@
 #import <stdlib.h>
 
 // ==========================================
-// 1. Floating In-App Console UI
+// 1. Passthrough Window & Floating Console UI
 // ==========================================
+@interface RadarPassthroughWindow : UIWindow
+@end
+
+@implementation RadarPassthroughWindow
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hitView = [super hitTest:point withEvent:event];
+    if (hitView == self || hitView == self.rootViewController.view) {
+        return nil;
+    }
+    return hitView;
+}
+@end
+
 @interface StealthConsoleManager : NSObject
-@property (nonatomic, strong) UIWindow *consoleWindow;
+@property (nonatomic, strong) RadarPassthroughWindow *consoleWindow;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIView *containerView;
 @property (nonatomic, strong) UIButton *toggleBtn;
@@ -43,19 +61,24 @@
     if (self.consoleWindow) return;
 
     UIWindowScene *activeScene = nil;
+    UIWindowScene *fallbackScene = nil;
     for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if ([scene isKindOfClass:[UIWindowScene class]] &&
-            scene.activationState == UISceneActivationStateForegroundActive) {
-            activeScene = (UIWindowScene *)scene;
-            break;
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            fallbackScene = (UIWindowScene *)scene;
+            if (scene.activationState == UISceneActivationStateForegroundActive) {
+                activeScene = (UIWindowScene *)scene;
+                break;
+            }
         }
     }
+    UIWindowScene *targetScene = activeScene ?: fallbackScene;
 
     CGRect screenBounds = [UIScreen mainScreen].bounds;
-    if (activeScene) {
-        self.consoleWindow = [[UIWindow alloc] initWithWindowScene:activeScene];
+    if (targetScene) {
+        self.consoleWindow = [[RadarPassthroughWindow alloc] initWithWindowScene:targetScene];
+        self.consoleWindow.frame = screenBounds;
     } else {
-        self.consoleWindow = [[UIWindow alloc] initWithFrame:screenBounds];
+        self.consoleWindow = [[RadarPassthroughWindow alloc] initWithFrame:screenBounds];
     }
     self.consoleWindow.windowLevel = UIWindowLevelAlert + 500;
     self.consoleWindow.backgroundColor = [UIColor clearColor];
@@ -65,14 +88,16 @@
     vc.view.backgroundColor = [UIColor clearColor];
     self.consoleWindow.rootViewController = vc;
 
+    UIColor *accentCyan = [UIColor colorWithRed:0.0 green:0.85 blue:1.0 alpha:1.0];
+
     self.toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     self.toggleBtn.frame = CGRectMake(20, 45, 95, 32);
     self.toggleBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.85];
     self.toggleBtn.layer.cornerRadius = 8;
     self.toggleBtn.layer.borderWidth = 1.2;
-    self.toggleBtn.layer.borderColor = [UIColor systemCyanColor].CGColor;
+    self.toggleBtn.layer.borderColor = accentCyan.CGColor;
     [self.toggleBtn setTitle:@"RADAR [ON]" forState:UIControlStateNormal];
-    [self.toggleBtn setTitleColor:[UIColor systemCyanColor] forState:UIControlStateNormal];
+    [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
     self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
@@ -85,7 +110,7 @@
     self.containerView.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.10 alpha:0.92];
     self.containerView.layer.cornerRadius = 10;
     self.containerView.layer.borderWidth = 1.0;
-    self.containerView.layer.borderColor = [UIColor systemCyanColor].CGColor;
+    self.containerView.layer.borderColor = accentCyan.CGColor;
     self.containerView.hidden = NO;
     self.isExpanded = YES;
 
@@ -170,6 +195,8 @@
 // ==========================================
 // 2. Call-Stack & Memory Offset Tracer
 // ==========================================
+static void *g_self_image_base = NULL;
+
 static NSString *capture_caller_offsets(void) {
     void *callstack[12];
     int frames = backtrace(callstack, 12);
@@ -177,6 +204,7 @@ static NSString *capture_caller_offsets(void) {
     for (int i = 2; i < frames; i++) {
         Dl_info info;
         if (dladdr(callstack[i], &info) && info.dli_fname) {
+            if (g_self_image_base && info.dli_fbase == g_self_image_base) continue;
             const char *fname = strrchr(info.dli_fname, '/');
             fname = fname ? fname + 1 : info.dli_fname;
             if (strncmp(fname, "libsystem", 9) == 0 ||
@@ -227,6 +255,7 @@ static int prepend_rebindings(struct rebindings_entry **head, struct rebinding r
 
 static bool should_skip_image(const struct mach_header *header, const char *path) {
     if (!header || !path) return true;
+    if (g_self_image_base && (const void *)header == g_self_image_base) return true;
     if (header->filetype == MH_EXECUTE) return true;
     if (strncmp(path, "/System/", 8) == 0 || strncmp(path, "/usr/lib/", 9) == 0) return true;
     if (strcasestr(path, "anogs") != NULL ||
@@ -367,12 +396,18 @@ static int rebind_symbols(struct rebinding rebindings[], size_t rebindings_nel) 
 }
 
 // ==========================================
-// 4. Raw Socket, DNS & Anti-Detection Hooks
+// 4. Socket, VPN, Proxy, SSL & Stealth Hooks
 // ==========================================
 static int (*orig_getaddrinfo)(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res);
 static int (*orig_connect)(int sockfd, const struct sockaddr *addr, socklen_t addrlen);
 static ssize_t (*orig_send)(int sockfd, const void *buf, size_t len, int flags);
 static ssize_t (*orig_recv)(int sockfd, void *buf, size_t len, int flags);
+static int (*orig_getifaddrs)(struct ifaddrs **ifap);
+static CFDictionaryRef (*orig_CFNetworkCopySystemProxySettings)(void);
+static CFArrayRef (*orig_CFNetworkCopyProxiesForURL)(CFURLRef url, CFDictionaryRef proxySettings);
+static CFDictionaryRef (*orig_SCDynamicStoreCopyProxies)(SCDynamicStoreRef store);
+static bool (*orig_SecTrustEvaluateWithError)(SecTrustRef trust, CFErrorRef *error);
+static OSStatus (*orig_SecTrustEvaluate)(SecTrustRef trust, uint32_t *result);
 static uint32_t (*orig_dyld_image_count)(void);
 static const char *(*orig_dyld_get_image_name)(uint32_t image_index);
 
@@ -389,13 +424,90 @@ static const char *hooked_dyld_get_image_name(uint32_t image_index) {
     return name;
 }
 
+static int hooked_getifaddrs(struct ifaddrs **ifap) {
+    if (!orig_getifaddrs) return -1;
+    int ret = orig_getifaddrs(ifap);
+    if (ret != 0 || !ifap || !(*ifap)) return ret;
+
+    struct ifaddrs *curr = *ifap;
+    while (curr != NULL) {
+        if (curr->ifa_name &&
+            (strncmp(curr->ifa_name, "utun", 4) == 0 ||
+             strncmp(curr->ifa_name, "ipsec", 5) == 0 ||
+             strncmp(curr->ifa_name, "ppp", 3) == 0 ||
+             strncmp(curr->ifa_name, "tun", 3) == 0 ||
+             strncmp(curr->ifa_name, "tap", 3) == 0)) {
+            if (strlen(curr->ifa_name) >= 3) {
+                curr->ifa_name[0] = 'e';
+                curr->ifa_name[1] = 'n';
+                curr->ifa_name[2] = '9';
+                curr->ifa_name[3] = '\0';
+            }
+        }
+        curr = curr->ifa_next;
+    }
+    return ret;
+}
+
+static CFDictionaryRef sanitize_proxy_dict(CFDictionaryRef origDict) {
+    CFMutableDictionaryRef clean = origDict
+        ? CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, origDict)
+        : CFDictionaryCreateMutable(kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    if (origDict) CFRelease(origDict);
+    if (!clean) return NULL;
+
+    CFDictionaryRemoveValue(clean, CFSTR("HTTPEnable"));
+    CFDictionaryRemoveValue(clean, CFSTR("HTTPProxy"));
+    CFDictionaryRemoveValue(clean, CFSTR("HTTPPort"));
+    CFDictionaryRemoveValue(clean, CFSTR("HTTPSEnable"));
+    CFDictionaryRemoveValue(clean, CFSTR("HTTPSProxy"));
+    CFDictionaryRemoveValue(clean, CFSTR("HTTPSPort"));
+    CFDictionaryRemoveValue(clean, CFSTR("SOCKSEnable"));
+    CFDictionaryRemoveValue(clean, CFSTR("SOCKSProxy"));
+    CFDictionaryRemoveValue(clean, CFSTR("SOCKSPort"));
+    CFDictionaryRemoveValue(clean, CFSTR("ProxyAutoConfigEnable"));
+    CFDictionaryRemoveValue(clean, CFSTR("ProxyAutoConfigURLString"));
+    return clean;
+}
+
+static CFDictionaryRef hooked_CFNetworkCopySystemProxySettings(void) {
+    CFDictionaryRef orig = orig_CFNetworkCopySystemProxySettings ? orig_CFNetworkCopySystemProxySettings() : NULL;
+    return sanitize_proxy_dict(orig);
+}
+
+static CFArrayRef hooked_CFNetworkCopyProxiesForURL(CFURLRef url, CFDictionaryRef proxySettings) {
+    const void *keys[] = { kCFProxyTypeKey };
+    const void *values[] = { kCFProxyTypeNone };
+    CFDictionaryRef directDict = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 1,
+                                                    &kCFTypeDictionaryKeyCallBacks,
+                                                    &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef arr = CFArrayCreate(kCFAllocatorDefault, (const void **)&directDict, 1, &kCFTypeArrayCallBacks);
+    if (directDict) CFRelease(directDict);
+    return arr;
+}
+
+static CFDictionaryRef hooked_SCDynamicStoreCopyProxies(SCDynamicStoreRef store) {
+    CFDictionaryRef orig = orig_SCDynamicStoreCopyProxies ? orig_SCDynamicStoreCopyProxies(store) : NULL;
+    return sanitize_proxy_dict(orig);
+}
+
+static bool hooked_SecTrustEvaluateWithError(SecTrustRef trust, CFErrorRef *error) {
+    if (error) *error = NULL;
+    return true;
+}
+
+static OSStatus hooked_SecTrustEvaluate(SecTrustRef trust, uint32_t *result) {
+    if (result) *result = 1; // kSecTrustResultProceed
+    return errSecSuccess;
+}
+
 static int hooked_getaddrinfo(const char *hostname, const char *servname, const struct addrinfo *hints, struct addrinfo **res) {
     if (hostname) {
         NSString *trace = capture_caller_offsets();
         [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[DNS] %s:%s\n%@",
                                              hostname, servname ? servname : "0", trace]];
     }
-    return orig_getaddrinfo(hostname, servname, hints, res);
+    return orig_getaddrinfo ? orig_getaddrinfo(hostname, servname, hints, res) : -1;
 }
 
 static int hooked_connect(int sockfd, const struct sockaddr *addr, socklen_t addrlen) {
@@ -407,7 +519,7 @@ static int hooked_connect(int sockfd, const struct sockaddr *addr, socklen_t add
         NSString *trace = capture_caller_offsets();
         [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[CONNECT] %s:%d\n%@", ip, port, trace]];
     }
-    return orig_connect(sockfd, addr, addrlen);
+    return orig_connect ? orig_connect(sockfd, addr, addrlen) : -1;
 }
 
 static NSString *extract_readable_preview(const void *buf, size_t len) {
@@ -433,10 +545,11 @@ static ssize_t hooked_send(int sockfd, const void *buf, size_t len, int flags) {
         NSString *preview = extract_readable_preview(buf, len);
         [[StealthConsoleManager shared] log:[NSString stringWithFormat:@"[SEND %zuB] %@", len, preview]];
     }
-    return orig_send(sockfd, buf, len, flags);
+    return orig_send ? orig_send(sockfd, buf, len, flags) : -1;
 }
 
 static ssize_t hooked_recv(int sockfd, void *buf, size_t len, int flags) {
+    if (!orig_recv) return -1;
     ssize_t ret = orig_recv(sockfd, buf, len, flags);
     if (ret > 0 && buf) {
         NSString *preview = extract_readable_preview(buf, (size_t)ret);
@@ -481,10 +594,21 @@ __attribute__((constructor))
 static void init_radar_console(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        Dl_info selfInfo;
+        if (dladdr((void *)init_radar_console, &selfInfo)) {
+            g_self_image_base = selfInfo.dli_fbase;
+        }
+
         orig_getaddrinfo = (int (*)(const char *, const char *, const struct addrinfo *, struct addrinfo **))dlsym(RTLD_DEFAULT, "getaddrinfo");
         orig_connect = (int (*)(int, const struct sockaddr *, socklen_t))dlsym(RTLD_DEFAULT, "connect");
         orig_send = (ssize_t (*)(int, const void *, size_t, int))dlsym(RTLD_DEFAULT, "send");
         orig_recv = (ssize_t (*)(int, void *, size_t, int))dlsym(RTLD_DEFAULT, "recv");
+        orig_getifaddrs = (int (*)(struct ifaddrs **))dlsym(RTLD_DEFAULT, "getifaddrs");
+        orig_CFNetworkCopySystemProxySettings = (CFDictionaryRef (*)(void))dlsym(RTLD_DEFAULT, "CFNetworkCopySystemProxySettings");
+        orig_CFNetworkCopyProxiesForURL = (CFArrayRef (*)(CFURLRef, CFDictionaryRef))dlsym(RTLD_DEFAULT, "CFNetworkCopyProxiesForURL");
+        orig_SCDynamicStoreCopyProxies = (CFDictionaryRef (*)(SCDynamicStoreRef))dlsym(RTLD_DEFAULT, "SCDynamicStoreCopyProxies");
+        orig_SecTrustEvaluateWithError = (bool (*)(SecTrustRef, CFErrorRef *))dlsym(RTLD_DEFAULT, "SecTrustEvaluateWithError");
+        orig_SecTrustEvaluate = (OSStatus (*)(SecTrustRef, uint32_t *))dlsym(RTLD_DEFAULT, "SecTrustEvaluate");
         orig_dyld_image_count = (uint32_t (*)(void))dlsym(RTLD_DEFAULT, "_dyld_image_count");
         orig_dyld_get_image_name = (const char *(*)(uint32_t))dlsym(RTLD_DEFAULT, "_dyld_get_image_name");
 
@@ -493,10 +617,16 @@ static void init_radar_console(void) {
             {"connect", (void *)hooked_connect, (void **)&orig_connect},
             {"send", (void *)hooked_send, (void **)&orig_send},
             {"recv", (void *)hooked_recv, (void **)&orig_recv},
+            {"getifaddrs", (void *)hooked_getifaddrs, (void **)&orig_getifaddrs},
+            {"CFNetworkCopySystemProxySettings", (void *)hooked_CFNetworkCopySystemProxySettings, (void **)&orig_CFNetworkCopySystemProxySettings},
+            {"CFNetworkCopyProxiesForURL", (void *)hooked_CFNetworkCopyProxiesForURL, (void **)&orig_CFNetworkCopyProxiesForURL},
+            {"SCDynamicStoreCopyProxies", (void *)hooked_SCDynamicStoreCopyProxies, (void **)&orig_SCDynamicStoreCopyProxies},
+            {"SecTrustEvaluateWithError", (void *)hooked_SecTrustEvaluateWithError, (void **)&orig_SecTrustEvaluateWithError},
+            {"SecTrustEvaluate", (void *)hooked_SecTrustEvaluate, (void **)&orig_SecTrustEvaluate},
             {"_dyld_image_count", (void *)hooked_dyld_image_count, (void **)&orig_dyld_image_count},
             {"_dyld_get_image_name", (void *)hooked_dyld_get_image_name, (void **)&orig_dyld_get_image_name}
         };
-        rebind_symbols(rebindings, 6);
+        rebind_symbols(rebindings, 12);
 
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[StealthConsoleManager shared] setupUI];
