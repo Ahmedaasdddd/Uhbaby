@@ -13,18 +13,21 @@ static const uintptr_t OFF_GATE1            = 0x124b080;
 static const uintptr_t OFF_MID_GATE         = 0x1c572c;
 static const uintptr_t OFF_GATE3            = 0x1a7f68;
 static const uintptr_t OFF_START_RUNTIME    = 0x124d1c4;
-static const uintptr_t OFF_RENDERER_START   = 0x1286140;
-static const uintptr_t OFF_RENDERER_TICK    = 0x1289c98;
+static const uintptr_t OFF_MOUNT_OVERLAY    = 0x124d984;
+static const uintptr_t OFF_ENSURE_LAUNCHER  = 0x124b4f0;
 static const uintptr_t OFF_LAUNCHER_START   = 0x126004c;
 static const uintptr_t OFF_LAUNCHER_TOGGLE  = 0x1262b1c;
-static const uintptr_t OFF_STREAM_SECURE    = 0x12658b8;
 
-static const ptrdiff_t IVAR_RUNTIME_STARTED = 0x8;
+// متغيرات Gate 1 في قسم __DATA القابل للكتابة
+static const uintptr_t DATA_G1_FLAG         = 0x5e0a218;
+static const uintptr_t DATA_G1_XOR_A        = 0x5e05f28;
+static const uintptr_t DATA_G1_XOR_B        = 0x5e05f30;
+static const uint64_t  G1_MAGIC_CONST       = 0xa59c3e71d4826b0fULL;
+
 static const ptrdiff_t IVAR_LAUNCH_AUTH     = 0x9;
-static const ptrdiff_t IVAR_SDK_STATE       = 0xd8;
 
 // ============================================================================
-// نظام التسجيل المزدوج (Console + Documents/meemo_vector_report.txt)
+// التسجيل المزدوج (Console + Documents/meemo_vector_report.txt)
 // ============================================================================
 static NSMutableString *gReportBuffer = nil;
 static NSString *gReportPath = nil;
@@ -35,7 +38,7 @@ static void MLog(NSString *format, ...) {
     NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
     va_end(args);
 
-    NSLog(@"[MEEMO-P2] %@", msg);
+    NSLog(@"[MEEMO-P3] %@", msg);
     if (gReportBuffer) {
         [gReportBuffer appendFormat:@"%@\n", msg];
         if (gReportPath) {
@@ -45,7 +48,7 @@ static void MLog(NSString *format, ...) {
 }
 
 // ============================================================================
-// درع منع الكراش لقراءة الذاكرة واستدعاء الدوال بأمان
+// درع الحماية من الكراش
 // ============================================================================
 static sigjmp_buf gJmpEnv;
 static volatile sig_atomic_t gGuardActive = 0;
@@ -75,18 +78,37 @@ static void InstallSignalGuard(void) {
     sigaction(SIGBUS, &sa, NULL);
 }
 
-static uintptr_t FindNVXBaseAddress(NSString **outImagePath) {
+static uintptr_t FindNVXBaseAddress(void) {
     Class cls = objc_getClass("NVX_8A41C0");
     if (!cls) return 0;
     IMP imp = class_getMethodImplementation(cls, sel_registerName("startRuntime"));
     Dl_info info;
     if (dladdr((void *)imp, &info) && info.dli_fbase) {
-        if (outImagePath && info.dli_fname) {
-            *outImagePath = [NSString stringWithUTF8String:info.dli_fname];
-        }
         return (uintptr_t)info.dli_fbase;
     }
     return 0;
+}
+
+static uintptr_t DecodeADRPTarget(uintptr_t pc, uint32_t adrpInsn, uint32_t nextInsn) {
+    if ((adrpInsn & 0x9F000000) != 0x90000000) return 0;
+    uint64_t immlo = (adrpInsn >> 29) & 0x3;
+    uint64_t immhi = (adrpInsn >> 5) & 0x7FFFF;
+    int64_t imm = (int64_t)((immhi << 2) | immlo);
+    if (imm & (1LL << 20)) imm |= ~((1LL << 21) - 1);
+    uintptr_t page = (pc & ~0xFFFULL) + (imm << 12);
+
+    if ((nextInsn & 0xFF800000) == 0x91000000) {
+        uint32_t imm12 = (nextInsn >> 10) & 0xFFF;
+        uint32_t shift = (nextInsn >> 22) & 0x1;
+        return page + (shift ? (imm12 << 12) : imm12);
+    }
+    if ((nextInsn & 0xFFC00000) == 0xF9400000) {
+        return page + (((nextInsn >> 10) & 0xFFF) * 8);
+    }
+    if ((nextInsn & 0xFFC00000) == 0xB9400000) {
+        return page + (((nextInsn >> 10) & 0xFFF) * 4);
+    }
+    return page;
 }
 
 static void DumpARM64Words(NSString *label, uintptr_t base, uintptr_t offset, int count) {
@@ -105,116 +127,6 @@ static void DumpARM64Words(NSString *label, uintptr_t base, uintptr_t offset, in
     MLog(@"%@", hexLine);
 }
 
-// فك عنوان ADRP + ADD/LDR من تعليمتين ARM64
-static uintptr_t DecodeADRPTarget(uintptr_t pc, uint32_t adrpInsn, uint32_t nextInsn) {
-    if ((adrpInsn & 0x9F000000) != 0x90000000) return 0;
-    uint64_t immlo = (adrpInsn >> 29) & 0x3;
-    uint64_t immhi = (adrpInsn >> 5) & 0x7FFFF;
-    int64_t imm = (int64_t)((immhi << 2) | immlo);
-    if (imm & (1LL << 20)) imm |= ~((1LL << 21) - 1); // Sign extend 21-bit
-    uintptr_t page = (pc & ~0xFFFULL) + (imm << 12);
-
-    // ADD (immediate): 0x91000000
-    if ((nextInsn & 0xFF800000) == 0x91000000) {
-        uint32_t imm12 = (nextInsn >> 10) & 0xFFF;
-        uint32_t shift = (nextInsn >> 22) & 0x1;
-        return page + (shift ? (imm12 << 12) : imm12);
-    }
-    // LDR (unsigned offset 64-bit): 0xF9400000
-    if ((nextInsn & 0xFFC00000) == 0xF9400000) {
-        uint32_t imm12 = (nextInsn >> 10) & 0xFFF;
-        return page + (imm12 * 8);
-    }
-    // LDR (unsigned offset 32-bit): 0xB9400000
-    if ((nextInsn & 0xFFC00000) == 0xB9400000) {
-        uint32_t imm12 = (nextInsn >> 10) & 0xFFF;
-        return page + (imm12 * 4);
-    }
-    return page;
-}
-
-static void InspectGateDataAndCode(uintptr_t base) {
-    MLog(@"--- [Phase 1: Full Gate Disassembly & __DATA Globals] ---");
-    DumpARM64Words(@"Gate1_Full", base, OFF_GATE1, 36);
-    DumpARM64Words(@"MidGate_Head", base, OFF_MID_GATE, 48);
-    DumpARM64Words(@"Gate3_Head", base, OFF_GATE3, 48);
-
-    // استخراج العناوين في قسم __DATA التي يقرأها Gate 1 و MidGate تلقائياً
-    gGuardActive = 1;
-    if (sigsetjmp(gJmpEnv, 1) == 0) {
-        uint32_t *g1 = (uint32_t *)(base + OFF_GATE1);
-        for (int i = 0; i < 32; i++) {
-            if ((g1[i] & 0x9F000000) == 0x90000000) {
-                uintptr_t pc = (uintptr_t)&g1[i];
-                uintptr_t target = DecodeADRPTarget(pc, g1[i], g1[i + 1]);
-                if (target > base) {
-                    uint64_t q0 = *(uint64_t *)target;
-                    uint64_t q1 = *(uint64_t *)(target + 8);
-                    MLog(@"[G1-DATA] ADRP at +0x%lx -> offset +0x%lx | [0]=0x%llx | [8]=0x%llx",
-                         pc - base, target - base, q0, q1);
-                }
-            }
-        }
-
-        uint32_t *mg = (uint32_t *)(base + OFF_MID_GATE);
-        for (int i = 0; i < 44; i++) {
-            if ((mg[i] & 0x9F000000) == 0x90000000) {
-                uintptr_t pc = (uintptr_t)&mg[i];
-                uintptr_t target = DecodeADRPTarget(pc, mg[i], mg[i + 1]);
-                if (target > base) {
-                    uint64_t q0 = *(uint64_t *)target;
-                    uint64_t q1 = *(uint64_t *)(target + 8);
-                    MLog(@"[MG-DATA] ADRP at +0x%lx -> offset +0x%lx | [0]=0x%llx | [8]=0x%llx",
-                         pc - base, target - base, q0, q1);
-                }
-            }
-        }
-    } else {
-        MLog(@"[DATA-SCAN] Fault at +0x%lx", gLastFaultAddr - base);
-    }
-    gGuardActive = 0;
-}
-
-static void DumpAllIvars(id obj, NSString *tag, NSMutableDictionary *outSubObjects) {
-    if (!obj) {
-        MLog(@"[IVAR] %@ -> Instance is NIL", tag);
-        return;
-    }
-    Class cls = object_getClass(obj);
-    unsigned int count = 0;
-    Ivar *ivars = class_copyIvarList(cls, &count);
-    MLog(@"[IVAR] %@ (%p | class=%s) has %u ivars:", tag, obj, class_getName(cls), count);
-    for (unsigned int i = 0; i < count; i++) {
-        const char *name = ivar_getName(ivars[i]);
-        const char *type = ivar_getTypeEncoding(ivars[i]);
-        ptrdiff_t offset = ivar_getOffset(ivars[i]);
-        uintptr_t rawPtr = (uintptr_t)(__bridge void *)obj + offset;
-
-        gGuardActive = 1;
-        if (sigsetjmp(gJmpEnv, 1) == 0) {
-            if (type[0] == '@') {
-                id subObj = object_getIvar(obj, ivars[i]);
-                MLog(@"   +0x%03tx | %-26s (%s) = %p (%@)", offset, name, type, subObj,
-                     subObj ? NSStringFromClass([subObj class]) : @"nil");
-                if (subObj && outSubObjects) {
-                    outSubObjects[NSStringFromClass([subObj class])] = subObj;
-                }
-            } else if (type[0] == 'B' || type[0] == 'c' || type[0] == 'C') {
-                uint8_t val = *(uint8_t *)rawPtr;
-                MLog(@"   +0x%03tx | %-26s (%s) = %u", offset, name, type, val);
-            } else if (type[0] == 'i' || type[0] == 'I') {
-                uint32_t val = *(uint32_t *)rawPtr;
-                MLog(@"   +0x%03tx | %-26s (%s) = 0x%x (%u)", offset, name, type, val, val);
-            } else {
-                uintptr_t val = *(uintptr_t *)rawPtr;
-                MLog(@"   +0x%03tx | %-26s (%s) = 0x%lx", offset, name, type, val);
-            }
-        }
-        gGuardActive = 0;
-    }
-    if (ivars) free(ivars);
-}
-
 static int CallGateSafe(uintptr_t base, uintptr_t offset) {
     int res = -1;
     gGuardActive = 1;
@@ -229,129 +141,177 @@ static int CallGateSafe(uintptr_t base, uintptr_t offset) {
     return res;
 }
 
-static double CallMidGateSafe(uintptr_t base) {
-    double res = -1.0;
+// ============================================================================
+// البحث عن الدوال التي تكتب في متغيرات Gate 1 (صيد دالة تفعيل الدخول)
+// ============================================================================
+static void HuntAuthWriters(uintptr_t base) {
+    MLog(@"--- [STEP 1: Hunting XREFs Writing to Gate 1 __DATA Globals] ---");
+    uintptr_t scanStart = base + 0x4000;
+    uintptr_t scanEnd   = base + 0x1300000;
+    int hits = 0;
+
     gGuardActive = 1;
     if (sigsetjmp(gJmpEnv, 1) == 0) {
-        typedef double (*MidFn)(void);
-        MidFn fn = (MidFn)(base + OFF_MID_GATE);
-        res = fn();
-    } else {
-        res = -999.0;
+        for (uintptr_t p = scanStart; p < scanEnd; p += 4) {
+            uint32_t insn = *(uint32_t *)p;
+            if ((insn & 0x9F000000) == 0x90000000) {
+                uint32_t next = *(uint32_t *)(p + 4);
+                uintptr_t target = DecodeADRPTarget(p, insn, next);
+                uintptr_t relTarget = target - base;
+                if (relTarget == DATA_G1_FLAG || relTarget == DATA_G1_XOR_A ||
+                    (target & ~0xFFFULL) == ((base + DATA_G1_FLAG) & ~0xFFFULL) ||
+                    (target & ~0xFFFULL) == ((base + DATA_G1_XOR_A) & ~0xFFFULL)) {
+                    uintptr_t off = p - base;
+                    if (off != (OFF_GATE1 + 0xc) && off != (OFF_GATE1 + 0x24)) {
+                        MLog(@"[XREF-HIT] Code at +0x%lx references page 0x%lx (target +0x%lx)",
+                             off, (target & ~0xFFFULL) - base, relTarget);
+                        // طباعة 16 تعليمة حول موقع الكتابة لكشف الدالة المحيطة
+                        uintptr_t dumpStart = (off > 0x20) ? (off - 0x20) : off;
+                        gGuardActive = 0;
+                        DumpARM64Words([NSString stringWithFormat:@"WriterCtx_0x%lx", off], base, dumpStart, 24);
+                        gGuardActive = 1;
+                        if (++hits >= 10) break;
+                    }
+                }
+            }
+        }
     }
     gGuardActive = 0;
-    return res;
+    MLog(@"[XREF-DONE] Total external writer references found: %d", hits);
 }
 
 // ============================================================================
-// مختبر المرحلة الثانية (بدون تعديل __TEXT نهائياً = صفر SIGKILL)
+// مسح متغيرات __DATA داخل Gate 3 (+0x1a7f68 .. +0x1a8b50)
 // ============================================================================
-static void RunPhase2Lab(void) {
+static void ScanGate3DataGlobals(uintptr_t base) {
+    MLog(@"\n--- [STEP 2: Scanning Gate 3 __DATA References] ---");
+    NSMutableSet<NSNumber *> *seenOffsets = [NSMutableSet set];
+    gGuardActive = 1;
+    if (sigsetjmp(gJmpEnv, 1) == 0) {
+        for (uintptr_t off = OFF_GATE3; off < OFF_GATE3 + 0xC00; off += 4) {
+            uintptr_t p = base + off;
+            uint32_t insn = *(uint32_t *)p;
+            if ((insn & 0x9F000000) == 0x90000000) {
+                uintptr_t target = DecodeADRPTarget(p, insn, *(uint32_t *)(p + 4));
+                uintptr_t rel = target - base;
+                if (rel >= 0x5a00000 && rel < 0x6200000 && ![seenOffsets containsObject:@(rel)]) {
+                    [seenOffsets addObject:@(rel)];
+                    uint64_t val = *(uint64_t *)target;
+                    MLog(@"[G3-DATA] at +0x%lx -> __DATA +0x%lx = 0x%llx", off, rel, val);
+                }
+            }
+        }
+    }
+    gGuardActive = 0;
+}
+
+// ============================================================================
+// فك تفعيل Gate 1 من __DATA واختبار تركيب الواجهة فوق شاشة الدخول
+// ============================================================================
+static void RunPhase3Lab(void) {
     NSArray *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     gReportPath = [docs.firstObject stringByAppendingPathComponent:@"meemo_vector_report.txt"];
     gReportBuffer = [NSMutableString string];
 
     InstallSignalGuard();
 
-    NSString *imgPath = nil;
-    uintptr_t base = FindNVXBaseAddress(&imgPath);
+    uintptr_t base = FindNVXBaseAddress();
     MLog(@"=================================================================");
-    MLog(@"MEEMO PHASE 2 SAFE PROBE (Zero __TEXT Patching - No SIGKILL)");
+    MLog(@"MEEMO PHASE 3 PROBE (__DATA Key Unlock + Auth XREF + UI Mount)");
     MLog(@"Base Address: 0x%lx", base);
     MLog(@"=================================================================");
 
     if (!base) return;
 
-    // 1. فحص تعليمات البوابات وبيانات __DATA
-    InspectGateDataAndCode(base);
+    // 1. صيد الدوال التي تكتب في متغيرات Gate 1 (دالة نجاح تسجيل الدخول)
+    HuntAuthWriters(base);
 
-    // 2. اصطياد الكائن الحي الحقيقي عبر +[NVX_8A41C0 sharedBootstrap]
-    MLog(@"\n--- [STEP 1: Fetching Live Coordinator via sharedBootstrap] ---");
-    id coord = nil;
+    // 2. استخراج متغيرات Gate 3 في __DATA
+    ScanGate3DataGlobals(base);
+
+    // 3. فحص رأس دوال تركيب الواجهة في NVX_8A41C0
+    MLog(@"\n--- [STEP 3: Inspecting UI Mount & Launcher Methods] ---");
+    DumpARM64Words(@"MountOverlay", base, OFF_MOUNT_OVERLAY, 24);
+    DumpARM64Words(@"EnsureLauncher", base, OFF_ENSURE_LAUNCHER, 24);
+
+    // 4. تفعيل Gate 1 عبر قسم __DATA فقط (بدون أي تعديل في __TEXT)
+    MLog(@"\n--- [STEP 4: Unlocking Gate 1 via Writable __DATA] ---");
+    int g1Before = CallGateSafe(base, OFF_GATE1);
+    int g3Before = CallGateSafe(base, OFF_GATE3);
+
+    gGuardActive = 1;
+    if (sigsetjmp(gJmpEnv, 1) == 0) {
+        uint32_t *flagPtr = (uint32_t *)(base + DATA_G1_FLAG);
+        uint64_t *xorAPtr = (uint64_t *)(base + DATA_G1_XOR_A);
+        uint64_t *xorBPtr = (uint64_t *)(base + DATA_G1_XOR_B);
+
+        *flagPtr = 1;
+        uint64_t targetXor = ((uintptr_t)xorAPtr) ^ G1_MAGIC_CONST;
+        uint64_t origB = *xorBPtr;
+        *xorAPtr = targetXor ^ origB; // يجعل xorAPtr ^ xorBPtr == targetXor بدقة!
+
+        MLog(@"[G1-UNLOCK] Wrote flag=1 at +0x%lx | XOR_A=0x%llx | XOR_B=0x%llx",
+             DATA_G1_FLAG, *xorAPtr, *xorBPtr);
+    } else {
+        MLog(@"[G1-UNLOCK] Fault writing __DATA at +0x%lx", gLastFaultAddr - base);
+    }
+    gGuardActive = 0;
+
+    int g1After = CallGateSafe(base, OFF_GATE1);
+    int g3After = CallGateSafe(base, OFF_GATE3);
+    MLog(@"[GATES] Before: G1=%d, G3=%d  --->  After __DATA Unlock: G1=%d, G3=%d",
+         g1Before, g3Before, g1After, g3After);
+
+    // 5. اختبار استدعاء mountOverlayInWindow:withConfig: و ensureLauncherControllerWithConfig:visible:
+    MLog(@"\n--- [STEP 5: Testing Direct Overlay & Launcher Mount on Login Window] ---");
     Class coordCls = objc_getClass("NVX_8A41C0");
-    SEL bootSel = sel_registerName("sharedBootstrap");
-    if (coordCls && [coordCls respondsToSelector:bootSel]) {
-        gGuardActive = 1;
-        if (sigsetjmp(gJmpEnv, 1) == 0) {
-            coord = ((id (*)(id, SEL))objc_msgSend)(coordCls, bootSel);
-        }
-        gGuardActive = 0;
+    id coord = ((id (*)(id, SEL))objc_msgSend)(coordCls, sel_registerName("sharedBootstrap"));
+    UIWindow *keyWin = nil;
+    for (UIWindow *w in [UIApplication sharedApplication].windows) {
+        if (w.isKeyWindow || !w.hidden) { keyWin = w; break; }
     }
 
-    NSMutableDictionary *subObjects = [NSMutableDictionary dictionary];
-    DumpAllIvars(coord, @"Coordinator (sharedBootstrap)", subObjects);
-
-    id renderer = subObjects[@"NVX_3F92E1"];
-    id launcher = subObjects[@"NVX_6E23C9"];
-    id overlayW = subObjects[@"NVX_1A59E7"];
-
-    DumpAllIvars(renderer, @"Renderer (NVX_3F92E1)", subObjects);
-    DumpAllIvars(launcher, @"Launcher (NVX_6E23C9)", subObjects);
-
-    int g1 = CallGateSafe(base, OFF_GATE1);
-    double mg = CallMidGateSafe(base);
-    int g3 = CallGateSafe(base, OFF_GATE3);
-    MLog(@"[GATES] G1 = %d | MidGate = %.2f (int=0x%x vs 0x3f7fcb92) | G3 = %d",
-         g1, mg, (uint32_t)(int64_t)mg, g3);
-
-    // 3. قراءة حالة _sdkInspectionState الحقيقية قبل أي تعديل
-    if (coord) {
-        uintptr_t cPtr = (uintptr_t)(__bridge void *)coord;
-        gGuardActive = 1;
-        if (sigsetjmp(gJmpEnv, 1) == 0) {
-            uintptr_t *sdkState = (uintptr_t *)(cPtr + IVAR_SDK_STATE);
-            MLog(@"[SDK-RAW] _sdkInspectionState (+0xd8): [0]=0x%lx | [1]=0x%lx | [2]=0x%lx | [3]=0x%lx",
-                 sdkState[0], sdkState[1], sdkState[2], sdkState[3]);
-        }
-        gGuardActive = 0;
-    }
-
-    // 4. فحص كل دوال NVX_6E23C9 (Launcher) و NVX_3F92E1 (Renderer) لمعرفة الدوال الداخلية التي لا تفحص البوابات
-    MLog(@"\n--- [STEP 2: Listing Internal Methods of Launcher & Renderer] ---");
-    for (NSString *cName in @[@"NVX_8A41C0", @"NVX_6E23C9", @"NVX_3F92E1", @"NVX_4B87F2"]) {
-        Class c = objc_getClass(cName.UTF8String);
-        if (!c) continue;
-        unsigned int mc = 0;
-        Method *ms = class_copyMethodList(c, &mc);
-        MLog(@"Class %@ (%u methods):", cName, mc);
-        for (unsigned int i = 0; i < mc; i++) {
-            IMP imp = method_getImplementation(ms[i]);
-            MLog(@"   - %-38s (+0x%lx)", sel_getName(method_getName(ms[i])), (uintptr_t)imp - base);
-        }
-        if (ms) free(ms);
-    }
-
-    // 5. تفعيل _launchAuthorized + حقن SDK وهمي + محاولة تشغيل الواجهة
-    MLog(@"\n--- [STEP 3: Activating Live Instances & Testing UI Trigger] ---");
-    if (coord) {
+    if (coord && keyWin) {
         uintptr_t cPtr = (uintptr_t)(__bridge void *)coord;
         gGuardActive = 1;
         if (sigsetjmp(gJmpEnv, 1) == 0) {
             *(uint8_t *)(cPtr + IVAR_LAUNCH_AUTH) = 1;
-            if ([coord respondsToSelector:sel_registerName("startRuntime")]) {
-                ((void (*)(id, SEL))objc_msgSend)(coord, sel_registerName("startRuntime"));
+
+            SEL mountSel = sel_registerName("mountOverlayInWindow:withConfig:");
+            if ([coord respondsToSelector:mountSel]) {
+                ((void (*)(id, SEL, id, id))objc_msgSend)(coord, mountSel, keyWin, nil);
+                MLog(@"[MOUNT] Called mountOverlayInWindow:%p withConfig:nil", keyWin);
             }
-            if (launcher && [launcher respondsToSelector:sel_registerName("start")]) {
+
+            SEL ensureSel = sel_registerName("ensureLauncherControllerWithConfig:visible:");
+            if ([coord respondsToSelector:ensureSel]) {
+                ((void (*)(id, SEL, id, BOOL))objc_msgSend)(coord, ensureSel, nil, YES);
+                MLog(@"[MOUNT] Called ensureLauncherControllerWithConfig:nil visible:YES");
+            }
+
+            id launcher = ((id (*)(id, SEL))objc_msgSend)(coord, sel_registerName("launcherController"));
+            id renderer = ((id (*)(id, SEL))objc_msgSend)(coord, sel_registerName("overlayRenderer"));
+            MLog(@"[POST-MOUNT] launcherController = %p | overlayRenderer = %p", launcher, renderer);
+
+            if (launcher) {
                 ((void (*)(id, SEL))objc_msgSend)(launcher, sel_registerName("start"));
-            }
-            if (launcher && [launcher respondsToSelector:sel_registerName("toggleMenu:")]) {
                 ((void (*)(id, SEL, id))objc_msgSend)(launcher, sel_registerName("toggleMenu:"), nil);
+                MLog(@"[POST-MOUNT] Triggered launcher start & toggleMenu: !");
             }
-            MLog(@"[STEP 3] Completed ObjC calls on live sharedBootstrap objects safely!");
         } else {
-            MLog(@"[STEP 3] Caught fault at PC +0x%lx", gLastFaultPC - base);
+            MLog(@"[MOUNT FAULT] Caught at PC +0x%lx accessing 0x%lx", gLastFaultPC - base, gLastFaultAddr);
         }
         gGuardActive = 0;
     }
 
     MLog(@"=================================================================");
-    MLog(@"PHASE 2 PROBE FINISHED CLEANLY (NO CRASH).");
+    MLog(@"PHASE 3 PROBE COMPLETE.");
     MLog(@"=================================================================");
 }
 
 __attribute__((constructor))
-static void MeemoPhase2Init(void) {
+static void MeemoPhase3Init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        RunPhase2Lab();
+        RunPhase3Lab();
     });
 }
