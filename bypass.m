@@ -2,9 +2,64 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
+#import <mach-o/loader.h>
 
 // ==========================================
-// 1. Top-Most Passthrough Window
+// 1. Safe Memory Reader (Crash-Free, 0 Hooks)
+// ==========================================
+static BOOL safe_read_bytes(uintptr_t addr, void *buf, size_t size) {
+    if (addr < 0x100000000ULL || !buf || size == 0) return NO;
+    vm_size_t outSize = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(),
+                                       (vm_address_t)addr,
+                                       (vm_size_t)size,
+                                       (vm_address_t)buf,
+                                       &outSize);
+    return (kr == KERN_SUCCESS && outSize == size);
+}
+
+static NSString *safe_read_cstring(uintptr_t addr, size_t maxLen) {
+    char buffer[512];
+    if (maxLen >= sizeof(buffer)) maxLen = sizeof(buffer) - 1;
+    memset(buffer, 0, sizeof(buffer));
+    for (size_t i = 0; i < maxLen; i++) {
+        char c = 0;
+        if (!safe_read_bytes(addr + i, &c, 1)) return nil;
+        if (c == '\0') {
+            if (i == 0) return nil;
+            return [NSString stringWithUTF8String:buffer];
+        }
+        if ((unsigned char)c < 0x20 && c != '\n' && c != '\r' && c != '\t') {
+            return nil;
+        }
+        buffer[i] = c;
+    }
+    return nil;
+}
+
+static NSString *resolve_pointer_string(uintptr_t ptr) {
+    if (ptr < 0x100000000ULL) return nil;
+    // Direct C string check
+    NSString *direct = safe_read_cstring(ptr, 300);
+    if (direct.length >= 2) return direct;
+
+    // Objective-C CFString literal struct check (+0x10 holds C string pointer)
+    uint64_t cfDataPtr = 0;
+    if (safe_read_bytes(ptr + 0x10, &cfDataPtr, sizeof(uint64_t))) {
+        cfDataPtr &= 0x0000FFFFFFFFFFFFULL;
+        if (cfDataPtr >= 0x100000000ULL) {
+            NSString *cfStr = safe_read_cstring(cfDataPtr, 300);
+            if (cfStr.length >= 1) {
+                return [NSString stringWithFormat:@"@\"%@\"", cfStr];
+            }
+        }
+    }
+    return nil;
+}
+
+// ==========================================
+// 2. Top-Most Passthrough Console
 // ==========================================
 @interface RadarPassthroughWindow : UIWindow
 @end
@@ -19,51 +74,29 @@
 }
 @end
 
-// ==========================================
-// 2. Live 1-Second Auto-Scanner Console
-// ==========================================
-@interface AdminUIExtractorConsole : NSObject
+@interface MeemoDisasmConsole : NSObject
 @property (nonatomic, strong) RadarPassthroughWindow *consoleWindow;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIView *containerView;
 @property (nonatomic, strong) UIButton *toggleBtn;
-@property (nonatomic, strong) UIButton *pauseBtn;
-@property (nonatomic, strong) UILabel *statusLbl;
 @property (nonatomic, assign) BOOL isExpanded;
-@property (nonatomic, assign) BOOL isPaused;
-@property (nonatomic, assign) NSUInteger scanCount;
 @property (nonatomic, strong) NSTimer *topGuardTimer;
-@property (nonatomic, strong) NSTimer *autoScanTimer;
-@property (nonatomic, strong) NSMutableSet<NSString *> *seenSignatures;
-@property (nonatomic, strong) NSMutableArray<NSString *> *eventTimeline;
-@property (nonatomic, copy) NSString *cachedSiblingClasses;
 + (instancetype)shared;
 - (void)setupUI;
-- (void)startAutoScanner;
-- (void)performScanTick;
+- (void)displayText:(NSString *)text;
 @end
 
-@implementation AdminUIExtractorConsole
+static void inspect_meemo_internals(void);
+
+@implementation MeemoDisasmConsole
 
 + (instancetype)shared {
-    static AdminUIExtractorConsole *inst = nil;
+    static MeemoDisasmConsole *inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        inst = [[AdminUIExtractorConsole alloc] init];
-        inst.seenSignatures = [NSMutableSet set];
-        inst.eventTimeline = [NSMutableArray array];
+        inst = [[MeemoDisasmConsole alloc] init];
     });
     return inst;
-}
-
-- (NSString *)currentTimeString {
-    static NSDateFormatter *fmt = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        fmt = [[NSDateFormatter alloc] init];
-        [fmt setDateFormat:@"HH:mm:ss"];
-    });
-    return [fmt stringFromDate:[NSDate date]];
 }
 
 - (void)setupUI {
@@ -100,23 +133,22 @@
 
     UIColor *accentCyan = [UIColor colorWithRed:0.0 green:0.95 blue:1.0 alpha:1.0];
 
-    // Floating button showing live scan count & timestamp every second
     self.toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.toggleBtn.frame = CGRectMake(16, 42, 165, 32);
+    self.toggleBtn.frame = CGRectMake(16, 42, 150, 32);
     self.toggleBtn.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.09 alpha:0.98];
     self.toggleBtn.layer.cornerRadius = 8;
     self.toggleBtn.layer.borderWidth = 1.5;
     self.toggleBtn.layer.borderColor = accentCyan.CGColor;
-    [self.toggleBtn setTitle:@"SCAN #0 (INIT)" forState:UIControlStateNormal];
+    [self.toggleBtn setTitle:@"MEEMO DUMP [0-HOOK]" forState:UIControlStateNormal];
     [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
-    self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
+    self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
     [self.toggleBtn addGestureRecognizer:pan];
 
     CGFloat w = MIN(screenBounds.size.width - 32, 460);
-    CGFloat h = 230;
+    CGFloat h = 225;
     self.containerView = [[UIView alloc] initWithFrame:CGRectMake(16, 78, w, h)];
     self.containerView.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:0.97];
     self.containerView.layer.cornerRadius = 10;
@@ -125,14 +157,14 @@
     self.containerView.hidden = NO;
     self.isExpanded = YES;
 
-    self.pauseBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.pauseBtn.frame = CGRectMake(w - 178, 6, 62, 24);
-    self.pauseBtn.backgroundColor = [UIColor systemOrangeColor];
-    self.pauseBtn.layer.cornerRadius = 5;
-    [self.pauseBtn setTitle:@"Pause" forState:UIControlStateNormal];
-    [self.pauseBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
-    self.pauseBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
-    [self.pauseBtn addTarget:self action:@selector(togglePause) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *scanBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    scanBtn.frame = CGRectMake(w - 182, 6, 66, 24);
+    scanBtn.backgroundColor = [UIColor systemOrangeColor];
+    scanBtn.layer.cornerRadius = 5;
+    [scanBtn setTitle:@"Re-Dump" forState:UIControlStateNormal];
+    [scanBtn setTitleColor:[UIColor blackColor] forState:UIControlStateNormal];
+    scanBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
+    [scanBtn addTarget:self action:@selector(triggerRescan) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *copyBtn = [UIButton buttonWithType:UIButtonTypeCustom];
     copyBtn.frame = CGRectMake(w - 110, 6, 50, 24);
@@ -152,32 +184,22 @@
     hideBtn.titleLabel.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
     [hideBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
-    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 192, 24)];
-    titleLbl.text = @"1.0s AUTO-SCANNER";
-    titleLbl.textColor = accentCyan;
+    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 196, 24)];
+    titleLbl.text = @"MeemoApp INTERNALS";
+    titleLbl.textColor = [UIColor systemGreenColor];
     titleLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
 
-    // Pinned Live Heartbeat Status Bar (Updates every 1.0 second)
-    self.statusLbl = [[UILabel alloc] initWithFrame:CGRectMake(8, 33, w - 16, 20)];
-    self.statusLbl.backgroundColor = [UIColor colorWithRed:0.06 green:0.16 blue:0.10 alpha:0.95];
-    self.statusLbl.layer.cornerRadius = 4;
-    self.statusLbl.layer.masksToBounds = YES;
-    self.statusLbl.textColor = [UIColor systemGreenColor];
-    self.statusLbl.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightBold];
-    self.statusLbl.text = @" ● STARTING 1.0s LIVE SCANNER...";
-
-    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(8, 56, w - 16, h - 64)];
+    self.logView = [[UITextView alloc] initWithFrame:CGRectMake(8, 34, w - 16, h - 42)];
     self.logView.backgroundColor = [UIColor clearColor];
     self.logView.textColor = [UIColor whiteColor];
     self.logView.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightMedium];
     self.logView.editable = NO;
-    self.logView.text = @"[*] Waiting for first 1.0s scan tick...\n";
+    self.logView.text = @"[*] Inspecting MeemoApp + 0x703b0...\n";
 
     [self.containerView addSubview:titleLbl];
-    [self.containerView addSubview:self.pauseBtn];
+    [self.containerView addSubview:scanBtn];
     [self.containerView addSubview:copyBtn];
     [self.containerView addSubview:hideBtn];
-    [self.containerView addSubview:self.statusLbl];
     [self.containerView addSubview:self.logView];
 
     [vc.view addSubview:self.toggleBtn];
@@ -194,31 +216,9 @@
     }];
 }
 
-- (void)startAutoScanner {
-    if (self.autoScanTimer) return;
-    [self performScanTick];
-    self.autoScanTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer * _Nonnull timer) {
-        [self performScanTick];
-    }];
-}
-
 - (void)toggleConsole {
     self.isExpanded = !self.isExpanded;
     self.containerView.hidden = !self.isExpanded;
-}
-
-- (void)togglePause {
-    self.isPaused = !self.isPaused;
-    if (self.isPaused) {
-        [self.pauseBtn setTitle:@"Resume" forState:UIControlStateNormal];
-        self.pauseBtn.backgroundColor = [UIColor systemYellowColor];
-        self.statusLbl.textColor = [UIColor systemYellowColor];
-        self.statusLbl.text = [NSString stringWithFormat:@" ❚❚ PAUSED | Total Scans: #%lu", (unsigned long)self.scanCount];
-    } else {
-        [self.pauseBtn setTitle:@"Pause" forState:UIControlStateNormal];
-        self.pauseBtn.backgroundColor = [UIColor systemOrangeColor];
-        [self performScanTick];
-    }
 }
 
 - (void)handlePan:(UIPanGestureRecognizer *)pan {
@@ -229,300 +229,299 @@
     [pan setTranslation:CGPointZero inView:self.consoleWindow];
 }
 
+- (void)triggerRescan {
+    inspect_meemo_internals();
+}
+
 - (void)copyLogs {
     [UIPasteboard generalPasteboard].string = self.logView.text ?: @"";
-    NSString *prev = self.statusLbl.text;
-    self.statusLbl.text = @" ✓ COPIED FULL REPORT TO CLIPBOARD!";
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        if ([self.statusLbl.text containsString:@"COPIED"]) {
-            self.statusLbl.text = prev;
-        }
+}
+
+- (void)displayText:(NSString *)text {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!self.consoleWindow) [self setupUI];
+        self.logView.text = text;
+        [UIPasteboard generalPasteboard].string = text;
     });
-}
-
-// ==========================================
-// 3. Read-Only ObjC Class, View & Action Extractor
-// ==========================================
-static NSString *format_imp_location(IMP imp, uintptr_t *outOffset, const char **outImage) {
-    if (!imp) return @"NULL";
-    Dl_info info;
-    if (dladdr((void *)imp, &info) && info.dli_fname) {
-        const char *shortName = strrchr(info.dli_fname, '/');
-        shortName = shortName ? shortName + 1 : info.dli_fname;
-        uintptr_t offset = (uintptr_t)imp - (uintptr_t)info.dli_fbase;
-        if (outOffset) *outOffset = offset;
-        if (outImage) *outImage = shortName;
-        return [NSString stringWithFormat:@"%s + 0x%lx", shortName, (unsigned long)offset];
-    }
-    return [NSString stringWithFormat:@"MEM(0x%lx)", (unsigned long)imp];
-}
-
-- (void)recordSignature:(NSString *)sig label:(NSString *)eventText time:(NSString *)timeStr changed:(BOOL *)hasNewChange {
-    if (!sig || sig.length == 0) return;
-    if (![self.seenSignatures containsObject:sig]) {
-        [self.seenSignatures addObject:sig];
-        [self.eventTimeline addObject:[NSString stringWithFormat:@"[%@] %@", timeStr, eventText]];
-        if (hasNewChange) *hasNewChange = YES;
-    }
-}
-
-- (void)dumpClassDetails:(Class)cls
-                  into:(NSMutableString *)out
-          anchorOffset:(uintptr_t *)anchorOffset {
-    if (!cls) return;
-    const char *img = class_getImageName(cls);
-    const char *shortImg = img ? (strrchr(img, '/') ? strrchr(img, '/') + 1 : img) : "unknown";
-    [out appendFormat:@"Class: %s (Image: %s)\n", class_getName(cls), shortImg];
-
-    unsigned int mCount = 0;
-    Method *methods = class_copyMethodList(cls, &mCount);
-    for (unsigned int i = 0; i < mCount; i++) {
-        SEL sel = method_getName(methods[i]);
-        IMP imp = method_getImplementation(methods[i]);
-        uintptr_t off = 0;
-        const char *bin = NULL;
-        NSString *loc = format_imp_location(imp, &off, &bin);
-        [out appendFormat:@"  - [%s] -> %@\n", sel_getName(sel), loc];
-        if (anchorOffset && *anchorOffset == 0 && off > 0 && bin && strcmp(bin, "ShadowTrackerExtra") == 0) {
-            *anchorOffset = off;
-        }
-    }
-    if (methods) free(methods);
-
-    unsigned int iCount = 0;
-    Ivar *ivars = class_copyIvarList(cls, &iCount);
-    for (unsigned int i = 0; i < iCount; i++) {
-        const char *iName = ivar_getName(ivars[i]);
-        const char *iType = ivar_getTypeEncoding(ivars[i]);
-        [out appendFormat:@"  ivar: %s (%s)\n", iName ?: "?", iType ?: "?"];
-    }
-    if (ivars) free(ivars);
-}
-
-- (void)dumpLiveObjectIvars:(id)obj
-                       into:(NSMutableString *)out
-                       time:(NSString *)timeStr
-                    changed:(BOOL *)hasNewChange {
-    if (!obj) return;
-    Class cls = object_getClass(obj);
-    NSString *clsName = NSStringFromClass(cls);
-    [out appendFormat:@"Live Instance: %@\n", clsName];
-
-    unsigned int iCount = 0;
-    Ivar *ivars = class_copyIvarList(cls, &iCount);
-    for (unsigned int i = 0; i < iCount; i++) {
-        const char *iName = ivar_getName(ivars[i]);
-        const char *iType = ivar_getTypeEncoding(ivars[i]);
-        if (iType && iType[0] == '@') {
-            @try {
-                id val = object_getIvar(obj, ivars[i]);
-                if (val) {
-                    NSString *desc = [val description];
-                    if (desc.length > 250) desc = [[desc substringToIndex:250] stringByAppendingString:@"..."];
-                    [out appendFormat:@"  %s = %@\n", iName ?: "?", desc];
-                    NSString *sig = [NSString stringWithFormat:@"IVAR:%@.%s=%@", clsName, iName ?: "?", desc];
-                    [self recordSignature:sig
-                                    label:[NSString stringWithFormat:@"Ivar %@.%s = %@", clsName, iName ?: "?", desc]
-                                     time:timeStr
-                                  changed:hasNewChange];
-                }
-            } @catch (NSException *e) {}
-        }
-    }
-    if (ivars) free(ivars);
-}
-
-- (void)walkViewTree:(UIView *)view
-               depth:(int)depth
-                into:(NSMutableString *)out
-                time:(NSString *)timeStr
-             changed:(BOOL *)hasNewChange {
-    if (!view || depth > 12) return;
-    NSMutableString *pad = [NSMutableString string];
-    for (int i = 0; i < depth; i++) [pad appendString:@"  "];
-
-    NSString *clsName = NSStringFromClass([view class]);
-    NSMutableString *extra = [NSMutableString string];
-
-    if ([view isKindOfClass:[UILabel class]]) {
-        NSString *t = ((UILabel *)view).text;
-        if (t.length > 0) {
-            [extra appendFormat:@" text=\"%@\"", t];
-            [self recordSignature:[NSString stringWithFormat:@"LBL:%@", t]
-                            label:[NSString stringWithFormat:@"Text: \"%@\"", t]
-                             time:timeStr
-                          changed:hasNewChange];
-        }
-    } else if ([view isKindOfClass:[UITextField class]]) {
-        UITextField *tf = (UITextField *)view;
-        [extra appendFormat:@" placeholder=\"%@\" text=\"%@\"", tf.placeholder ?: @"", tf.text ?: @""];
-        if (tf.text.length > 0) {
-            [self recordSignature:[NSString stringWithFormat:@"TF:%@", tf.text]
-                            label:[NSString stringWithFormat:@"Input: \"%@\"", tf.text]
-                             time:timeStr
-                          changed:hasNewChange];
-        }
-    } else if ([view isKindOfClass:[UIButton class]]) {
-        UIButton *btn = (UIButton *)view;
-        NSString *title = [btn titleForState:UIControlStateNormal] ?: btn.titleLabel.text;
-        if (title.length > 0) {
-            [extra appendFormat:@" title=\"%@\"", title];
-        }
-    }
-
-    if ([view isKindOfClass:[UIControl class]]) {
-        UIControl *ctrl = (UIControl *)view;
-        for (id target in ctrl.allTargets) {
-            NSArray<NSString *> *actions = [ctrl actionsForTarget:target forControlEvent:UIControlEventTouchUpInside];
-            for (NSString *act in actions) {
-                SEL s = NSSelectorFromString(act);
-                IMP imp = class_getMethodImplementation([target class], s);
-                NSString *loc = format_imp_location(imp, NULL, NULL);
-                NSString *actInfo = [NSString stringWithFormat:@"[%@ %@] -> %@", NSStringFromClass([target class]), act, loc];
-                [extra appendFormat:@" ACTION=%@", actInfo];
-                [self recordSignature:[NSString stringWithFormat:@"ACT:%@", actInfo]
-                                label:[NSString stringWithFormat:@"Button Action: %@", actInfo]
-                                 time:timeStr
-                              changed:hasNewChange];
-            }
-        }
-    }
-
-    [out appendFormat:@"%@<%@>%@\n", pad, clsName, extra];
-    for (UIView *sub in view.subviews) {
-        [self walkViewTree:sub depth:depth + 1 into:out time:timeStr changed:hasNewChange];
-    }
-}
-
-- (void)performScanTick {
-    if (self.isPaused) return;
-    if (!self.consoleWindow) [self setupUI];
-
-    self.scanCount++;
-    NSString *timeStr = [self currentTimeString];
-    BOOL hasNewChange = (self.scanCount == 1);
-
-    // Update floating button every single second so user sees live ticks
-    NSString *pulseDot = (self.scanCount % 2 == 0) ? @"●" : @"○";
-    [self.toggleBtn setTitle:[NSString stringWithFormat:@"%@ #%lu (%@)", pulseDot, (unsigned long)self.scanCount, timeStr]
-                    forState:UIControlStateNormal];
-
-    NSMutableString *body = [NSMutableString string];
-    uintptr_t modAnchorOffset = 0;
-
-    // 1. Inspect Target Mod Classes (w1P7zQ, r9N0c1, o8V9c1)
-    [body appendString:@"--- 2. TARGET MOD CLASSES (w1P7zQ, r9N0c1, o8V9c1) ---\n"];
-    NSArray *targetNames = @[@"w1P7zQ", @"r9N0c1", @"o8V9c1"];
-    for (NSString *cName in targetNames) {
-        Class cls = objc_getClass(cName.UTF8String);
-        if (cls) {
-            [self dumpClassDetails:cls into:body anchorOffset:&modAnchorOffset];
-        } else {
-            [body appendFormat:@"Class %@ not found\n", cName];
-        }
-    }
-
-    // 2. Walk Live Windows, ViewControllers & Button Actions
-    [body appendString:@"\n--- 3. LIVE VIEW TREE & BUTTON ACTIONS ---\n"];
-    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        for (UIWindow *win in ws.windows) {
-            if ([win isKindOfClass:[RadarPassthroughWindow class]]) continue;
-            NSString *winCls = NSStringFromClass([win class]);
-            BOOL isCustomWin = ![winCls hasPrefix:@"UI"] && ![winCls hasPrefix:@"_UI"];
-            if (win.windowLevel >= 1000 || isCustomWin) {
-                [self recordSignature:[NSString stringWithFormat:@"WIN:%@(%.0f)", winCls, win.windowLevel]
-                                label:[NSString stringWithFormat:@"Window: %@ (Level: %.0f)", winCls, win.windowLevel]
-                                 time:timeStr
-                              changed:&hasNewChange];
-                [body appendFormat:@"Window: %@ (Level: %.0f)\n", winCls, win.windowLevel];
-                [self dumpLiveObjectIvars:win into:body time:timeStr changed:&hasNewChange];
-                if (win.rootViewController) {
-                    [self dumpLiveObjectIvars:win.rootViewController into:body time:timeStr changed:&hasNewChange];
-                    [self walkViewTree:win.rootViewController.view depth:1 into:body time:timeStr changed:&hasNewChange];
-                }
-                for (UIView *sub in win.subviews) {
-                    [self walkViewTree:sub depth:1 into:body time:timeStr changed:&hasNewChange];
-                }
-            }
-        }
-    }
-
-    // 3. Cache Sibling Mod Classes once discovered (keeps 1.0s scans lag-free)
-    if (!self.cachedSiblingClasses && modAnchorOffset > 0) {
-        NSMutableString *sib = [NSMutableString string];
-        [sib appendFormat:@"\n--- 4. SIBLING MOD CLASSES NEAR 0x%lx ---\n", (unsigned long)modAnchorOffset];
-        unsigned int numClasses = 0;
-        Class *allClasses = objc_copyClassList(&numClasses);
-        for (unsigned int i = 0; i < numClasses; i++) {
-            Class c = allClasses[i];
-            unsigned int mCount = 0;
-            Method *methods = class_copyMethodList(c, &mCount);
-            if (methods && mCount > 0) {
-                IMP imp = method_getImplementation(methods[0]);
-                uintptr_t off = 0;
-                const char *bin = NULL;
-                format_imp_location(imp, &off, &bin);
-                if (bin && strcmp(bin, "ShadowTrackerExtra") == 0 && off > 0) {
-                    uintptr_t diff = (off > modAnchorOffset) ? (off - modAnchorOffset) : (modAnchorOffset - off);
-                    if (diff < 0x300000) {
-                        [sib appendFormat:@"  %s (first method @ 0x%lx, methods: %u)\n",
-                         class_getName(c), (unsigned long)off, mCount];
-                    }
-                }
-            }
-            if (methods) free(methods);
-        }
-        if (allClasses) free(allClasses);
-        self.cachedSiblingClasses = sib;
-        hasNewChange = YES;
-    }
-
-    // Update Pinned Live Heartbeat Status Bar every single second
-    self.statusLbl.textColor = [UIColor systemGreenColor];
-    self.statusLbl.text = [NSString stringWithFormat:@" %@ LIVE 1.0s | Scan #%lu | Last: %@ | Events: %lu",
-                           pulseDot, (unsigned long)self.scanCount, timeStr, (unsigned long)self.eventTimeline.count];
-
-    // Update full text view, file & clipboard whenever a new event/UI change is captured
-    if (hasNewChange) {
-        NSMutableString *fullReport = [NSMutableString string];
-        [fullReport appendFormat:@"=== AUTO-SCANNER REPORT (1.0s LIVE | 0 HOOKS) ===\n"];
-        [fullReport appendFormat:@"Last Check: %@ | Total Scans: #%lu | Events: %lu\n\n",
-         timeStr, (unsigned long)self.scanCount, (unsigned long)self.eventTimeline.count];
-
-        [fullReport appendString:@"--- 1. CAPTURED EVENTS TIMELINE ---\n"];
-        for (NSString *ev in self.eventTimeline) {
-            [fullReport appendFormat:@"  %@\n", ev];
-        }
-        [fullReport appendString:@"\n"];
-        [fullReport appendString:body];
-        if (self.cachedSiblingClasses) {
-            [fullReport appendString:self.cachedSiblingClasses];
-        }
-
-        self.logView.text = fullReport;
-        [UIPasteboard generalPasteboard].string = fullReport;
-
-        NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-        NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
-        NSString *outPath = [docsDir stringByAppendingPathComponent:@"admin_ui_internals.txt"];
-        [fullReport writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    }
 }
 
 @end
 
 // ==========================================
+// 3. ARM64 Function & String Analyzer
+// ==========================================
+static NSString *describe_address(uintptr_t addr, uintptr_t meemoBase) {
+    Dl_info info;
+    if (dladdr((void *)addr, &info) && info.dli_fname) {
+        const char *shortName = strrchr(info.dli_fname, '/');
+        shortName = shortName ? shortName + 1 : info.dli_fname;
+        uintptr_t off = addr - (uintptr_t)info.dli_fbase;
+        if (info.dli_sname && info.dli_saddr == (void *)addr) {
+            return [NSString stringWithFormat:@"%s (%s + 0x%lx)", info.dli_sname, shortName, (unsigned long)off];
+        }
+        return [NSString stringWithFormat:@"%s + 0x%lx", shortName, (unsigned long)off];
+    }
+    if (meemoBase > 0 && addr > meemoBase && (addr - meemoBase) < 0x2000000) {
+        return [NSString stringWithFormat:@"MeemoApp + 0x%lx", (unsigned long)(addr - meemoBase)];
+    }
+    return [NSString stringWithFormat:@"0x%lx", (unsigned long)addr];
+}
+
+static void disassemble_arm64_func(uintptr_t funcAddr,
+                                   uintptr_t meemoBase,
+                                   NSString *funcLabel,
+                                   NSDictionary<NSNumber *, NSString *> *methodMap,
+                                   NSMutableString *out) {
+    [out appendFormat:@"\n=== FUNCTION DISASM: %@ (@ MeemoApp + 0x%lx) ===\n",
+     funcLabel, (unsigned long)(funcAddr - meemoBase)];
+
+    uint64_t adrpPages[32] = {0};
+    BOOL adrpValid[32] = {NO};
+
+    for (uint32_t i = 0; i < 450; i++) {
+        uintptr_t pc = funcAddr + (i * 4);
+        uint32_t insn = 0;
+        if (!safe_read_bytes(pc, &insn, sizeof(uint32_t))) {
+            [out appendString:@"  [Unreadable memory]\n"];
+            break;
+        }
+
+        uintptr_t relOff = pc - meemoBase;
+
+        // ADRP Xd, #page
+        if ((insn & 0x9F000000) == 0x90000000) {
+            uint32_t rd = insn & 0x1F;
+            uint64_t immlo = (insn >> 29) & 0x3;
+            uint64_t immhi = (insn >> 5) & 0x7FFFF;
+            int64_t imm = (int64_t)((immhi << 2) | immlo);
+            if (imm & 0x100000) imm |= ~0x1FFFFFULL;
+            adrpPages[rd] = (pc & ~0xFFFULL) + (uint64_t)(imm << 12);
+            adrpValid[rd] = YES;
+        }
+        // ADD Xd, Xn, #imm12
+        else if ((insn & 0xFF800000) == 0x91000000) {
+            uint32_t rd = insn & 0x1F;
+            uint32_t rn = (insn >> 5) & 0x1F;
+            uint64_t imm12 = (insn >> 10) & 0xFFF;
+            if ((insn >> 22) & 0x1) imm12 <<= 12;
+            if (rn < 31 && adrpValid[rn]) {
+                uintptr_t target = adrpPages[rn] + imm12;
+                adrpPages[rd] = target;
+                adrpValid[rd] = YES;
+                NSString *str = resolve_pointer_string(target);
+                if (str) {
+                    [out appendFormat:@"  +0x%lx: REF %@ -> %@\n",
+                     (unsigned long)relOff, describe_address(target, meemoBase), str];
+                }
+            } else {
+                adrpValid[rd] = NO;
+            }
+        }
+        // LDR Xt, [Xn, #uimm] (64-bit unsigned offset)
+        else if ((insn & 0xFFC00000) == 0xF9400000) {
+            uint32_t rt = insn & 0x1F;
+            uint32_t rn = (insn >> 5) & 0x1F;
+            uint64_t imm12 = ((insn >> 10) & 0xFFF) * 8;
+            if (rn < 31 && adrpValid[rn]) {
+                uintptr_t ptrAddr = adrpPages[rn] + imm12;
+                uint64_t loadedVal = 0;
+                if (safe_read_bytes(ptrAddr, &loadedVal, sizeof(uint64_t))) {
+                    loadedVal &= 0x0000FFFFFFFFFFFFULL;
+                    NSString *str = resolve_pointer_string(loadedVal);
+                    if (str) {
+                        [out appendFormat:@"  +0x%lx: LDR %@ -> %@\n",
+                         (unsigned long)relOff, describe_address(loadedVal, meemoBase), str];
+                    } else if (loadedVal >= 0x100000000ULL) {
+                        NSString *desc = describe_address(loadedVal, meemoBase);
+                        if (![desc hasPrefix:@"0x"]) {
+                            [out appendFormat:@"  +0x%lx: LDR_PTR -> %@\n", (unsigned long)relOff, desc];
+                        }
+                    }
+                }
+            }
+            adrpValid[rt] = NO;
+        }
+        // BL #imm26
+        else if ((insn & 0xFC000000) == 0x94000000) {
+            uint32_t imm26 = insn & 0x03FFFFFF;
+            int64_t off = (int64_t)imm26;
+            if (off & 0x02000000) off |= ~0x03FFFFFFULL;
+            uintptr_t target = pc + (uint64_t)(off << 2);
+            NSString *mName = methodMap[@(target - meemoBase)];
+            if (mName) {
+                [out appendFormat:@"  +0x%lx: BL %@ (MeemoApp + 0x%lx)\n",
+                 (unsigned long)relOff, mName, (unsigned long)(target - meemoBase)];
+            } else {
+                [out appendFormat:@"  +0x%lx: BL %@\n",
+                 (unsigned long)relOff, describe_address(target, meemoBase)];
+            }
+        }
+        // RET / RETAA / RETAB
+        else if (insn == 0xD65F03C0 || insn == 0xD65F0FFF || insn == 0xD65F0BFF) {
+            [out appendFormat:@"  +0x%lx: RET\n", (unsigned long)relOff];
+            if (i > 4) break;
+        }
+    }
+}
+
+static void scan_meemo_cstrings(uintptr_t meemoBase, NSMutableString *out) {
+    struct mach_header_64 hdr;
+    if (!safe_read_bytes(meemoBase, &hdr, sizeof(hdr))) return;
+    if (hdr.magic != MH_MAGIC_64) return;
+
+    uintptr_t cmdAddr = meemoBase + sizeof(struct mach_header_64);
+    uintptr_t slide = 0;
+    BOOL slideFound = NO;
+
+    for (uint32_t i = 0; i < hdr.ncmds; i++) {
+        struct load_command lc;
+        if (!safe_read_bytes(cmdAddr, &lc, sizeof(lc))) break;
+        if (lc.cmd == LC_SEGMENT_64) {
+            struct segment_command_64 seg;
+            if (safe_read_bytes(cmdAddr, &seg, sizeof(seg))) {
+                if (strcmp(seg.segname, "__TEXT") == 0 && !slideFound) {
+                    slide = meemoBase - seg.vmaddr;
+                    slideFound = YES;
+                }
+                if (strcmp(seg.segname, "__TEXT") == 0) {
+                    uintptr_t sectAddr = cmdAddr + sizeof(struct segment_command_64);
+                    for (uint32_t s = 0; s < seg.nsects; s++) {
+                        struct section_64 sect;
+                        if (safe_read_bytes(sectAddr, &sect, sizeof(sect))) {
+                            if (strncmp(sect.sectname, "__cstring", 9) == 0) {
+                                uintptr_t start = sect.addr + slide;
+                                uintptr_t end = start + sect.size;
+                                [out appendFormat:@"\n--- 4. MeemoApp FILTERED CSTRINGS (size: 0x%llx) ---\n", sect.size];
+
+                                NSArray *keywords = @[@"http", @"server-vip", @"vpn", @"proxy", @"utun", @"verify",
+                                                      @"network", @"license", @"invalid", @"admin", @"token",
+                                                      @"key", @"auth", @"udid", @"hwid", @"expire", @"status", @"success"];
+                                uintptr_t cur = start;
+                                int printed = 0;
+                                while (cur < end && printed < 220) {
+                                    NSString *str = safe_read_cstring(cur, 280);
+                                    if (str.length > 0) {
+                                        NSString *low = str.lowercaseString;
+                                        BOOL match = NO;
+                                        for (NSString *kw in keywords) {
+                                            if ([low containsString:kw]) {
+                                                match = YES;
+                                                break;
+                                            }
+                                        }
+                                        if (match) {
+                                            [out appendFormat:@"  +0x%lx: \"%@\"\n",
+                                             (unsigned long)(cur - meemoBase), str];
+                                            printed++;
+                                        }
+                                        cur += str.length + 1;
+                                    } else {
+                                        cur++;
+                                    }
+                                }
+                            }
+                        }
+                        sectAddr += sizeof(struct section_64);
+                    }
+                }
+            }
+        }
+        cmdAddr += lc.cmdsize;
+    }
+}
+
+static void inspect_meemo_internals(void) {
+    NSMutableString *report = [NSMutableString string];
+    [report appendString:@"=== MeemoApp INTERNALS & DISASM REPORT (0 HOOKS) ===\n\n"];
+
+    uintptr_t meemoBase = 0;
+    NSMutableDictionary<NSNumber *, NSString *> *methodMap = [NSMutableDictionary dictionary];
+
+    // 1. Dump all methods & ivars of r8W4jQ, n3C4a5, s8W9jK, v1P2qR, k7V2m
+    [report appendString:@"--- 1. ALL METHODS & IVARS OF r8W4jQ & n3C4a5 ---\n"];
+    NSArray *targetClasses = @[@"r8W4jQ", @"n3C4a5", @"s8W9jK", @"v1P2qR", @"k7V2m"];
+    for (NSString *cName in targetClasses) {
+        Class cls = objc_getClass(cName.UTF8String);
+        if (!cls) {
+            [report appendFormat:@"Class %@ not found\n", cName];
+            continue;
+        }
+        [report appendFormat:@"Class: %@\n", cName];
+        unsigned int mCount = 0;
+        Method *methods = class_copyMethodList(cls, &mCount);
+        for (unsigned int i = 0; i < mCount; i++) {
+            SEL sel = method_getName(methods[i]);
+            IMP imp = method_getImplementation(methods[i]);
+            Dl_info info;
+            if (dladdr((void *)imp, &info) && info.dli_fname) {
+                if (meemoBase == 0 && strstr(info.dli_fname, "MeemoApp")) {
+                    meemoBase = (uintptr_t)info.dli_fbase;
+                }
+                uintptr_t off = (uintptr_t)imp - (uintptr_t)info.dli_fbase;
+                NSString *mSig = [NSString stringWithFormat:@"[%@ %s]", cName, sel_getName(sel)];
+                methodMap[@(off)] = mSig;
+                [report appendFormat:@"  - [%s] -> MeemoApp + 0x%lx\n", sel_getName(sel), (unsigned long)off];
+            }
+        }
+        if (methods) free(methods);
+    }
+
+    // 2. Collect all sibling classes in MeemoApp
+    [report appendString:@"\n--- 2. ALL OBJC CLASSES INSIDE MeemoApp ---\n"];
+    if (meemoBase > 0) {
+        unsigned int numClasses = 0;
+        Class *allClasses = objc_copyClassList(&numClasses);
+        for (unsigned int i = 0; i < numClasses; i++) {
+            Class c = allClasses[i];
+            const char *img = class_getImageName(c);
+            if (img && strstr(img, "MeemoApp")) {
+                unsigned int mCount = 0;
+                Method *methods = class_copyMethodList(c, &mCount);
+                uintptr_t firstOff = 0;
+                for (unsigned int m = 0; m < mCount; m++) {
+                    IMP imp = method_getImplementation(methods[m]);
+                    Dl_info info;
+                    if (dladdr((void *)imp, &info) && (uintptr_t)info.dli_fbase == meemoBase) {
+                        uintptr_t off = (uintptr_t)imp - meemoBase;
+                        if (firstOff == 0) firstOff = off;
+                        NSString *mSig = [NSString stringWithFormat:@"[%s %s]", class_getName(c), sel_getName(method_getName(methods[m]))];
+                        methodMap[@(off)] = mSig;
+                    }
+                }
+                [report appendFormat:@"  %s (methods: %u, first @ 0x%lx)\n", class_getName(c), mCount, (unsigned long)firstOff];
+                if (methods) free(methods);
+            }
+        }
+        if (allClasses) free(allClasses);
+
+        // 3. Disassemble Log in button handler [r8W4jQ c5F2tP] @ 0x703b0 & Contact @ 0x73684
+        disassemble_arm64_func(meemoBase + 0x703b0, meemoBase, @"[r8W4jQ c5F2tP] (Log in)", methodMap, report);
+        disassemble_arm64_func(meemoBase + 0x73684, meemoBase, @"[r8W4jQ c6T3tP] (Contact)", methodMap, report);
+
+        // 4. Scan MeemoApp __cstring section for URLs, VPN checks & auth keys
+        scan_meemo_cstrings(meemoBase, report);
+    } else {
+        [report appendString:@"MeemoApp base address not found.\n"];
+    }
+
+    NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
+    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_internals.txt"];
+    [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+
+    [[MeemoDisasmConsole shared] displayText:report];
+}
+
+// ==========================================
 // 4. Entry Point (0 Hooks)
 // ==========================================
 __attribute__((constructor))
-static void init_admin_ui_extractor(void) {
+static void init_meemo_disasm(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [[AdminUIExtractorConsole shared] setupUI];
-            [[AdminUIExtractorConsole shared] startAutoScanner];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[MeemoDisasmConsole shared] setupUI];
+            inspect_meemo_internals();
         });
     });
 }
