@@ -28,7 +28,7 @@ static BOOL is_address_writable(uintptr_t addr) {
     kern_return_t kr = vm_region_64(mach_task_self(),
                                     &region,
                                     &size,
-                                    VM_REGION_BASIC_INFO_64,
+                                    VM_REGION_BASIC_INFO_COUNT_64,
                                     (vm_region_info_t)&info,
                                     &count,
                                     &object_name);
@@ -57,7 +57,7 @@ static id get_metal_device(void) {
 }
 
 // ==========================================
-// 2. Safe Writable __DATA Lazy Symbol Rebinder (Never Touches __DATA_CONST)
+// 2. Safe Writable __DATA Lazy Symbol Rebinder
 // ==========================================
 static int hook_csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize) {
     (void)pid;
@@ -109,7 +109,6 @@ static void rebind_writable_lazy_symbols(const struct mach_header_64 *header, in
         const struct load_command *lc = (const struct load_command *)cur;
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
-            // ONLY touch __DATA (strictly skip __DATA_CONST which is hardware read-only)
             if (strcmp(seg->segname, "__DATA") == 0) {
                 const struct section_64 *secs = (const struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
                 for (uint32_t j = 0; j < seg->nsects; j++) {
@@ -173,7 +172,52 @@ static void unlock_writable_data_gates(uintptr_t base) {
 }
 
 // ==========================================
-// 4. Safe Objective-C Method Swizzling
+// 4. Status Toast Pill
+// ==========================================
+static void show_status_toast(NSString *msg) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindowScene *activeScene = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                s.activationState == UISceneActivationStateForegroundActive) {
+                activeScene = (UIWindowScene *)s;
+                break;
+            }
+        }
+        if (!activeScene) return;
+
+        UIWindow *toastWin = [[UIWindow alloc] initWithWindowScene:activeScene];
+        toastWin.frame = CGRectMake(16, 14, 340, 28);
+        toastWin.windowLevel = 9999999.0;
+        toastWin.backgroundColor = [UIColor clearColor];
+        toastWin.userInteractionEnabled = NO;
+
+        UILabel *lbl = [[UILabel alloc] initWithFrame:toastWin.bounds];
+        lbl.backgroundColor = [UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:0.92];
+        lbl.textColor = [UIColor colorWithRed:0.15 green:0.98 blue:0.55 alpha:1.0];
+        lbl.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightBold];
+        lbl.textAlignment = NSTextAlignmentCenter;
+        lbl.layer.cornerRadius = 7.0;
+        lbl.layer.masksToBounds = YES;
+        lbl.layer.borderWidth = 1.0;
+        lbl.layer.borderColor = [UIColor colorWithRed:0.15 green:0.98 blue:0.55 alpha:0.65].CGColor;
+        lbl.text = msg;
+
+        [toastWin addSubview:lbl];
+        toastWin.hidden = NO;
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [UIView animateWithDuration:0.35 animations:^{
+                toastWin.alpha = 0.0;
+            } completion:^(BOOL finished) {
+                toastWin.hidden = YES;
+            }];
+        });
+    });
+}
+
+// ==========================================
+// 5. Objective-C Method Swizzling
 // ==========================================
 static void swizzle_instance_method(Class cls, SEL sel, IMP newImp, IMP *outOrig) {
     if (!cls || !sel || !newImp) return;
@@ -203,7 +247,6 @@ static BOOL bypass_crv_step_lease(id self, SEL _cmd, id tk, uint32_t seq, uint64
     return YES;
 }
 
-// Keep floating icon window visible when NVX_6E23C9 refresh runs
 static void bypass_launcher_refresh(id self, SEL _cmd) {
     (void)_cmd;
     if ([self respondsToSelector:@selector(floatingWindow)]) {
@@ -212,59 +255,10 @@ static void bypass_launcher_refresh(id self, SEL _cmd) {
             fw.hidden = NO;
             fw.alpha = 1.0;
             fw.userInteractionEnabled = YES;
-        }
-    }
-}
-
-static IMP orig_renderer_start_imp = NULL;
-static SEL resolved_render_thread_sel = NULL;
-
-static SEL find_renderer_thread_selector(Class rendererCls) {
-    if (!rendererCls) return NULL;
-    unsigned int mc = 0;
-    Method *ms = class_copyMethodList(rendererCls, &mc);
-    SEL found = NULL;
-    for (unsigned int i = 0; i < mc; i++) {
-        SEL s = method_getName(ms[i]);
-        const char *name = sel_getName(s);
-        const char *enc = method_getTypeEncoding(ms[i]);
-        if (!name || !enc) continue;
-        // Thread entry signature is void (id self, SEL _cmd, id arg) -> "v24@0:8@16"
-        if (strcmp(enc, "v24@0:8@16") == 0) {
-            if (strncmp(name, "set", 3) != 0 && strcmp(name, "tick:") != 0) {
-                found = s;
-                break;
+            if (fw.windowLevel < 5000.0) {
+                fw.windowLevel = 5000.0;
             }
         }
-    }
-    if (ms) free(ms);
-    return found;
-}
-
-static void bypass_renderer_start(id self, SEL _cmd) {
-    if (!resolved_render_thread_sel) {
-        resolved_render_thread_sel = find_renderer_thread_selector(object_getClass(self));
-    }
-    if (resolved_render_thread_sel && [self respondsToSelector:resolved_render_thread_sel]) {
-        uint8_t *raw = (uint8_t *)(__bridge void *)self;
-        if (raw[0xc] != 0) return;
-        raw[0xc] = 1;
-        raw[0xd] = 0;
-
-        NSThread *renderThread = [[NSThread alloc] initWithTarget:self
-                                                         selector:resolved_render_thread_sel
-                                                           object:nil];
-        renderThread.name = @"com.admin.overlay.render";
-        renderThread.qualityOfService = NSQualityOfServiceUserInteractive;
-
-        if ([self respondsToSelector:@selector(setThread:)]) {
-            ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(setThread:), renderThread);
-        }
-        [renderThread start];
-        return;
-    }
-    if (orig_renderer_start_imp) {
-        ((void (*)(id, SEL))orig_renderer_start_imp)(self, _cmd);
     }
 }
 
@@ -311,93 +305,274 @@ static void apply_objc_bypasses(void) {
     if (launcherCls) {
         swizzle_instance_method(launcherCls, @selector(refresh), (IMP)bypass_launcher_refresh, NULL);
     }
-
-    Class rendererCls = objc_getClass("NVX_3F92E1");
-    if (rendererCls) {
-        swizzle_instance_method(rendererCls, @selector(start), (IMP)bypass_renderer_start, &orig_renderer_start_imp);
-    }
 }
 
 // ==========================================
-// 5. Silent Gate3 Tail Tracer (Only If Gate3 Still Returns 0)
+// 6. Full ARM64/arm64e Diagnostic Dumper
 // ==========================================
-static void trace_gate3_if_needed(uintptr_t base, uint32_t g3Result) {
-    if (!base || g3Result != 0) return;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
-        NSMutableString *log = [NSMutableString stringWithString:@"=== GATE3 TAIL CALLS ===\n"];
-        for (uintptr_t off = 0x1a83e8; off < 0x1a8b50; off += 4) {
-            uint32_t insn = 0;
-            if (!safe_read_bytes(base + off, &insn, 4)) break;
-            if ((insn & 0xFC000000) == 0x94000000) {
-                int64_t imm = insn & 0x03FFFFFF;
-                if (imm & 0x02000000) imm |= ~0x03FFFFFFULL;
-                uintptr_t tgt = base + off + (uint64_t)(imm << 2);
-                Dl_info info;
-                if (dladdr((void *)tgt, &info) && info.dli_sname) {
-                    [log appendFormat:@"+0x%lx -> %s\n", (unsigned long)off, info.dli_sname];
+static NSString *disasm_arm64_range(uintptr_t base, uintptr_t startOff, size_t maxBytes) {
+    NSMutableString *out = [NSMutableString string];
+    uint64_t pageBase[32] = {0};
+
+    for (size_t i = 0; i < maxBytes; i += 4) {
+        uintptr_t off = startOff + i;
+        uintptr_t pc = base + off;
+        uint32_t insn = 0;
+        if (!safe_read_bytes(pc, &insn, 4)) break;
+
+        if ((insn & 0x9F000000) == 0x90000000) {
+            uint32_t rd = insn & 0x1F;
+            int64_t immlo = (insn >> 29) & 0x3;
+            int64_t immhi = (insn >> 5) & 0x7FFFF;
+            int64_t imm = (immhi << 2) | immlo;
+            if (imm & 0x100000) imm |= ~0x1FFFFFULL;
+            uint64_t targetPage = (pc & ~0xFFFULL) + (uint64_t)(imm << 12);
+            pageBase[rd] = targetPage;
+            [out appendFormat:@"  +0x%lx: ADRP X%u, 0x%llx\n", (unsigned long)off, rd, targetPage - base];
+        } else if ((insn & 0xFFC00000) == 0x91000000) {
+            uint32_t rd = insn & 0x1F;
+            uint32_t rn = (insn >> 5) & 0x1F;
+            uint32_t imm12 = (insn >> 10) & 0xFFF;
+            uint32_t shift = (insn >> 22) & 0x1;
+            uint64_t addVal = (uint64_t)imm12 << (shift ? 12 : 0);
+            if (pageBase[rn] != 0) {
+                uint64_t full = pageBase[rn] + addVal;
+                pageBase[rd] = full;
+                char sbuf[80] = {0};
+                if (safe_read_bytes(full, sbuf, 79) && sbuf[0] >= 0x20 && sbuf[0] < 0x7F) {
+                    for (int c = 0; c < 79; c++) {
+                        if (sbuf[c] == '\n' || sbuf[c] == '\r') sbuf[c] = ' ';
+                        if (sbuf[c] < 0x20 || sbuf[c] > 0x7E) { sbuf[c] = 0; break; }
+                    }
+                    [out appendFormat:@"  +0x%lx: ADD X%u, X%u, #0x%llx -> \"%s\" (0x%llx)\n",
+                     (unsigned long)off, rd, rn, addVal, sbuf, full - base];
                 } else {
-                    [log appendFormat:@"+0x%lx -> 0x%lx\n", (unsigned long)off, (unsigned long)(tgt - base)];
+                    [out appendFormat:@"  +0x%lx: ADD X%u, X%u, #0x%llx -> 0x%llx\n",
+                     (unsigned long)off, rd, rn, addVal, full - base];
+                }
+            }
+        } else if ((insn & 0xFFC00000) == 0xF9400000 || (insn & 0xFFC00000) == 0xB9400000 || (insn & 0xFFC00000) == 0x39400000) {
+            uint32_t rt = insn & 0x1F;
+            uint32_t rn = (insn >> 5) & 0x1F;
+            uint32_t imm12 = (insn >> 10) & 0xFFF;
+            uint32_t sz = (insn >> 30) & 0x3;
+            uint64_t byteOff = (uint64_t)imm12 << sz;
+            if (pageBase[rn] != 0) {
+                uint64_t full = pageBase[rn] + byteOff;
+                uint64_t ptrVal = 0;
+                safe_read_bytes(full, &ptrVal, 8);
+                Dl_info info;
+                uintptr_t stripped = strip_pac(ptrVal);
+                if (stripped > 0x100000000ULL && dladdr((void *)stripped, &info) && info.dli_sname) {
+                    [out appendFormat:@"  +0x%lx: LDR X%u, [0x%llx] -> %s\n",
+                     (unsigned long)off, rt, full - base, info.dli_sname];
+                } else {
+                    [out appendFormat:@"  +0x%lx: LDR X%u, [0x%llx] (val=0x%llx)\n",
+                     (unsigned long)off, rt, full - base, ptrVal];
+                }
+            } else {
+                [out appendFormat:@"  +0x%lx: LDR X%u, [X%u, #0x%llx]\n",
+                 (unsigned long)off, rt, rn, byteOff];
+            }
+        } else if ((insn & 0xFC000000) == 0x94000000) {
+            int64_t imm = insn & 0x03FFFFFF;
+            if (imm & 0x02000000) imm |= ~0x03FFFFFFULL;
+            uintptr_t tgt = pc + (uint64_t)(imm << 2);
+            Dl_info info;
+            if (dladdr((void *)tgt, &info) && info.dli_sname) {
+                [out appendFormat:@"  +0x%lx: BL %s\n", (unsigned long)off, info.dli_sname];
+            } else {
+                [out appendFormat:@"  +0x%lx: BL 0x%lx\n", (unsigned long)off, (unsigned long)(tgt - base)];
+            }
+        } else if ((insn & 0xFFFFFC1F) == 0xD63F0000) {
+            uint32_t rn = (insn >> 5) & 0x1F;
+            [out appendFormat:@"  +0x%lx: BLR X%u\n", (unsigned long)off, rn];
+        } else if ((insn & 0xFC000000) == 0x14000000) {
+            int64_t imm = insn & 0x03FFFFFF;
+            if (imm & 0x02000000) imm |= ~0x03FFFFFFULL;
+            uintptr_t tgt = pc + (uint64_t)(imm << 2);
+            [out appendFormat:@"  +0x%lx: B 0x%lx\n", (unsigned long)off, (unsigned long)(tgt - base)];
+        } else if ((insn & 0xFF000010) == 0x54000000) {
+            int64_t imm = (insn >> 5) & 0x7FFFF;
+            if (imm & 0x40000) imm |= ~0x7FFFFULL;
+            uintptr_t tgt = pc + (uint64_t)(imm << 2);
+            const char *conds[16] = {"EQ","NE","CS","CC","MI","PL","VS","VC","HI","LS","GE","LT","GT","LE","AL","NV"};
+            [out appendFormat:@"  +0x%lx: B.%s 0x%lx\n", (unsigned long)off, conds[insn & 0xF], (unsigned long)(tgt - base)];
+        } else if ((insn & 0x7E000000) == 0x34000000) {
+            BOOL is64 = (insn >> 31) & 1;
+            BOOL nz = (insn >> 24) & 1;
+            uint32_t rt = insn & 0x1F;
+            int64_t imm = (insn >> 5) & 0x7FFFF;
+            if (imm & 0x40000) imm |= ~0x7FFFFULL;
+            uintptr_t tgt = pc + (uint64_t)(imm << 2);
+            [out appendFormat:@"  +0x%lx: %s %c%u, 0x%lx\n",
+             (unsigned long)off, nz ? "CBNZ" : "CBZ", is64 ? 'X' : 'W', rt, (unsigned long)(tgt - base)];
+        } else if ((insn & 0x7E000000) == 0x36000000) {
+            BOOL nz = (insn >> 24) & 1;
+            uint32_t rt = insn & 0x1F;
+            uint32_t bit = ((insn >> 31) << 5) | ((insn >> 19) & 0x1F);
+            int64_t imm = (insn >> 5) & 0x3FFF;
+            if (imm & 0x2000) imm |= ~0x3FFFULL;
+            uintptr_t tgt = pc + (uint64_t)(imm << 2);
+            [out appendFormat:@"  +0x%lx: %s W%u, #%u, 0x%lx\n",
+             (unsigned long)off, nz ? "TBNZ" : "TBZ", rt, bit, (unsigned long)(tgt - base)];
+        } else if ((insn & 0x7F800000) == 0x52800000) {
+            BOOL is64 = (insn >> 31) & 1;
+            uint32_t rd = insn & 0x1F;
+            uint32_t imm16 = (insn >> 5) & 0xFFFF;
+            uint32_t hw = (insn >> 21) & 0x3;
+            uint64_t val = (uint64_t)imm16 << (hw * 16);
+            [out appendFormat:@"  +0x%lx: MOVZ %c%u, #0x%llx\n",
+             (unsigned long)off, is64 ? 'X' : 'W', rd, val];
+        } else if (insn == 0xD65F03C0 || insn == 0xD65F0FFF || insn == 0xD65F0BFF) {
+            [out appendFormat:@"  +0x%lx: RET\n", (unsigned long)off];
+            if (i > 0x40) break;
+        }
+    }
+    return out;
+}
+
+static void write_full_diagnostic_dump(uintptr_t base, uint32_t g1, uint32_t g3, id renderer, id launcher) {
+    if (!base) return;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        NSMutableString *dump = [NSMutableString string];
+        [dump appendFormat:@"=== MEEMO FULL DIAGNOSTIC DUMP ===\nBase: 0x%lx | G1=%u | G3=%u | Renderer=%@ | Launcher=%@\n\n",
+         (unsigned long)base, g1, g3, renderer, launcher];
+
+        NSArray *classes = @[
+            @"NVX_8A41C0", @"NVX_3F92E1", @"NVX_6E23C9", @"NVX_1A59E7",
+            @"NVX_7C14B8", @"NVX_4B87F2", @"NVX_D931B5", @"NVX_C274A1"
+        ];
+
+        for (NSString *clsName in classes) {
+            Class cls = objc_getClass(clsName.UTF8String);
+            if (!cls) continue;
+            [dump appendFormat:@"--- Class: %@ ---\n", clsName];
+            unsigned int ic = 0;
+            Ivar *ivars = class_copyIvarList(cls, &ic);
+            for (unsigned int i = 0; i < ic; i++) {
+                [dump appendFormat:@"  ivar +0x%tx: %s (%s)\n", ivar_getOffset(ivars[i]), ivar_getName(ivars[i]), ivar_getTypeEncoding(ivars[i])];
+            }
+            if (ivars) free(ivars);
+
+            unsigned int mc = 0;
+            Method *ms = class_copyMethodList(cls, &mc);
+            for (unsigned int i = 0; i < mc; i++) {
+                SEL s = method_getName(ms[i]);
+                uintptr_t imp = strip_pac((uint64_t)(uintptr_t)method_getImplementation(ms[i]));
+                uintptr_t off = (imp > base) ? (imp - base) : 0;
+                [dump appendFormat:@"  - %s [%s] -> +0x%lx\n", sel_getName(s), method_getTypeEncoding(ms[i]), (unsigned long)off];
+            }
+            if (ms) free(ms);
+            [dump appendString:@"\n"];
+        }
+
+        [dump appendString:@"=== DISASM: Gate3 (0x1a7f68 .. 0x1a8b50) ===\n"];
+        [dump appendString:disasm_arm64_range(base, 0x1a7f68, 0xBE8)];
+
+        // Disassemble NVX_8A41C0 startRuntime
+        Class bCls = objc_getClass("NVX_8A41C0");
+        if (bCls) {
+            Method m = class_getInstanceMethod(bCls, @selector(startRuntime));
+            if (m) {
+                uintptr_t imp = strip_pac((uint64_t)(uintptr_t)method_getImplementation(m));
+                if (imp > base && imp < base + 0x5000000) {
+                    [dump appendFormat:@"\n=== DISASM: -[NVX_8A41C0 startRuntime] (+0x%lx) ===\n", (unsigned long)(imp - base)];
+                    [dump appendString:disasm_arm64_range(base, imp - base, 0x500)];
                 }
             }
         }
+
+        // Disassemble NVX_3F92E1 methods
+        Class rCls = objc_getClass("NVX_3F92E1");
+        if (rCls) {
+            unsigned int mc = 0;
+            Method *ms = class_copyMethodList(rCls, &mc);
+            for (unsigned int i = 0; i < mc; i++) {
+                const char *sname = sel_getName(method_getName(ms[i]));
+                uintptr_t imp = strip_pac((uint64_t)(uintptr_t)method_getImplementation(ms[i]));
+                if (imp > base && imp < base + 0x5000000) {
+                    [dump appendFormat:@"\n=== DISASM: -[NVX_3F92E1 %s] (+0x%lx) ===\n", sname, (unsigned long)(imp - base)];
+                    [dump appendString:disasm_arm64_range(base, imp - base, 0x350)];
+                }
+            }
+            if (ms) free(ms);
+        }
+
+        // Disassemble NVX_6E23C9 methods
+        Class lCls = objc_getClass("NVX_6E23C9");
+        if (lCls) {
+            unsigned int mc = 0;
+            Method *ms = class_copyMethodList(lCls, &mc);
+            for (unsigned int i = 0; i < mc; i++) {
+                const char *sname = sel_getName(method_getName(ms[i]));
+                uintptr_t imp = strip_pac((uint64_t)(uintptr_t)method_getImplementation(ms[i]));
+                if (imp > base && imp < base + 0x5000000) {
+                    [dump appendFormat:@"\n=== DISASM: -[NVX_6E23C9 %s] (+0x%lx) ===\n", sname, (unsigned long)(imp - base)];
+                    [dump appendString:disasm_arm64_range(base, imp - base, 0x280)];
+                }
+            }
+            if (ms) free(ms);
+        }
+
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
         if (docs) {
-            [log writeToFile:[docs stringByAppendingPathComponent:@"meemo_g3_calls.txt"]
-                  atomically:YES
-                    encoding:NSUTF8StringEncoding
-                       error:nil];
+            [dump writeToFile:[docs stringByAppendingPathComponent:@"meemo_full_diag.txt"]
+                   atomically:YES
+                     encoding:NSUTF8StringEncoding
+                        error:nil];
         }
-    });
-}
-
-// ==========================================
-// 6. Status Toast Pill (Auto-Dismisses in 4s)
-// ==========================================
-static void show_status_toast(NSString *msg) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindowScene *activeScene = nil;
-        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]] &&
-                s.activationState == UISceneActivationStateForegroundActive) {
-                activeScene = (UIWindowScene *)s;
-                break;
-            }
-        }
-        if (!activeScene) return;
-
-        UIWindow *toastWin = [[UIWindow alloc] initWithWindowScene:activeScene];
-        toastWin.frame = CGRectMake(16, 14, 330, 28);
-        toastWin.windowLevel = 9999999.0;
-        toastWin.backgroundColor = [UIColor clearColor];
-        toastWin.userInteractionEnabled = NO;
-
-        UILabel *lbl = [[UILabel alloc] initWithFrame:toastWin.bounds];
-        lbl.backgroundColor = [UIColor colorWithRed:0.04 green:0.07 blue:0.10 alpha:0.92];
-        lbl.textColor = [UIColor colorWithRed:0.15 green:0.98 blue:0.55 alpha:1.0];
-        lbl.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightBold];
-        lbl.textAlignment = NSTextAlignmentCenter;
-        lbl.layer.cornerRadius = 7.0;
-        lbl.layer.masksToBounds = YES;
-        lbl.layer.borderWidth = 1.0;
-        lbl.layer.borderColor = [UIColor colorWithRed:0.15 green:0.98 blue:0.55 alpha:0.65].CGColor;
-        lbl.text = msg;
-
-        [toastWin addSubview:lbl];
-        toastWin.hidden = NO;
-
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [UIView animateWithDuration:0.35 animations:^{
-                toastWin.alpha = 0.0;
-            } completion:^(BOOL finished) {
-                toastWin.hidden = YES;
-            }];
-        });
     });
 }
 
 // ==========================================
 // 7. Window Manager & Direct Runtime Mount
 // ==========================================
+static id g_renderer = nil;
+static UIView *g_metalView = nil;
+static id g_launcher = nil;
+
+static void manual_toggle_menu(void) {
+    if (!g_renderer) {
+        show_status_toast(@"ADMIN Tap: Renderer is NIL (Send Diag)");
+        return;
+    }
+    BOOL newVis = YES;
+    if ([g_renderer respondsToSelector:@selector(toggleMenuVisible)]) {
+        ((void (*)(id, SEL))objc_msgSend)(g_renderer, @selector(toggleMenuVisible));
+    }
+    if ([g_renderer respondsToSelector:@selector(isMenuVisible)]) {
+        newVis = ((BOOL (*)(id, SEL))objc_msgSend)(g_renderer, @selector(isMenuVisible));
+    } else if ([g_renderer respondsToSelector:@selector(setMenuVisible:)]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(g_renderer, @selector(setMenuVisible:), YES);
+    }
+    if (g_metalView) {
+        g_metalView.userInteractionEnabled = newVis;
+        if ([g_metalView respondsToSelector:@selector(setMenuVisible:)]) {
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(g_metalView, @selector(setMenuVisible:), newVis);
+        }
+    }
+    show_status_toast([NSString stringWithFormat:@"ADMIN Tap -> MenuVisible: %d", newVis]);
+}
+
+@interface MeemoTapProxy : NSObject
++ (instancetype)shared;
+- (void)onFloatingTapped:(UITapGestureRecognizer *)gr;
+@end
+
+@implementation MeemoTapProxy
++ (instancetype)shared {
+    static MeemoTapProxy *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ inst = [[MeemoTapProxy alloc] init]; });
+    return inst;
+}
+- (void)onFloatingTapped:(UITapGestureRecognizer *)gr {
+    (void)gr;
+    manual_toggle_menu();
+}
+@end
+
 static UIWindow *suppress_login_and_get_game_window(UIWindowScene **outScene) {
     Class floatingWinCls = objc_getClass("NVX_1A59E7");
     UIWindow *gameWindow = nil;
@@ -412,9 +587,14 @@ static UIWindow *suppress_login_and_get_game_window(UIWindowScene **outScene) {
         for (UIWindow *win in ws.windows) {
             if (floatingWinCls && [win isKindOfClass:floatingWinCls]) {
                 win.hidden = NO;
+                win.alpha = 1.0;
+                win.userInteractionEnabled = YES;
+                if (win.windowLevel < 5000.0) {
+                    win.windowLevel = 5000.0;
+                }
                 continue;
             }
-            if (win.windowLevel >= 2000.0 && win.windowLevel < 9000000.0) {
+            if (win.windowLevel >= 2000.0 && win.windowLevel < 4500.0) {
                 win.hidden = YES;
                 win.alpha = 0.0;
                 win.userInteractionEnabled = NO;
@@ -466,7 +646,6 @@ static void launch_mod_runtime(void) {
         return;
     }
 
-    // Load config store & enable overlay master toggle (+0xfc)
     Class storeCls = objc_getClass("NVX_D931B5");
     if (storeCls && [storeCls respondsToSelector:@selector(sharedStore)]) {
         id configStore = ((id (*)(id, SEL))objc_msgSend)(storeCls, @selector(sharedStore));
@@ -479,7 +658,6 @@ static void launch_mod_runtime(void) {
         }
     }
 
-    // Try official bootstrap start first
     Class bootCls = objc_getClass("NVX_8A41C0");
     id bootstrap = nil;
     BOOL runtimeStarted = NO;
@@ -498,7 +676,6 @@ static void launch_mod_runtime(void) {
         }
     }
 
-    // Mount native views, Metal renderer & floating launcher directly
     if (!runtimeStarted) {
         Class secureViewCls = objc_getClass("NVX_4B87F2");
         Class metalViewCls  = objc_getClass("NVX_7C14B8");
@@ -513,7 +690,7 @@ static void launch_mod_runtime(void) {
         if (secureViewCls) {
             secureView = ((id (*)(id, SEL, CGRect))objc_msgSend)([secureViewCls alloc], @selector(initWithFrame:), bounds);
             secureView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-            secureView.userInteractionEnabled = YES;
+            secureView.userInteractionEnabled = NO;
             if ([secureView respondsToSelector:@selector(setSecure:)]) {
                 ((void (*)(id, SEL, BOOL))objc_msgSend)(secureView, @selector(setSecure:), YES);
             }
@@ -527,25 +704,36 @@ static void launch_mod_runtime(void) {
             metalView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             metalView.backgroundColor = [UIColor clearColor];
             metalView.opaque = NO;
+            metalView.userInteractionEnabled = NO;
 
             UIView *host = secureView;
             if (secureView && [secureView respondsToSelector:@selector(clearView)]) {
                 UIView *cv = ((id (*)(id, SEL))objc_msgSend)(secureView, @selector(clearView));
-                if (cv) host = cv;
+                if (cv) {
+                    cv.userInteractionEnabled = NO;
+                    host = cv;
+                }
             }
             [host ?: gameWindow addSubview:metalView];
         }
+        g_metalView = metalView;
 
         id renderer = nil;
         id mtlDevice = get_metal_device();
         if (rendererCls && metalView && mtlDevice) {
-            renderer = ((id (*)(id, SEL, id, id, BOOL))objc_msgSend)(
-                [rendererCls alloc],
-                @selector(initWithView:device:permission:),
-                metalView,
-                mtlDevice,
-                YES
-            );
+            id allocR = [rendererCls alloc];
+            if ([allocR respondsToSelector:@selector(initWithView:device:permission:)]) {
+                renderer = ((id (*)(id, SEL, id, id, BOOL))objc_msgSend)(
+                    allocR, @selector(initWithView:device:permission:), metalView, mtlDevice, YES
+                );
+            } else if ([allocR respondsToSelector:@selector(initWithView:device:)]) {
+                renderer = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                    allocR, @selector(initWithView:device:), metalView, mtlDevice
+                );
+            } else {
+                renderer = [allocR init];
+            }
+
             if (renderer) {
                 if (secureView && [renderer respondsToSelector:@selector(setPrivacyHostView:)]) {
                     ((void (*)(id, SEL, id))objc_msgSend)(renderer, @selector(setPrivacyHostView:), secureView);
@@ -561,6 +749,7 @@ static void launch_mod_runtime(void) {
                 }
             }
         }
+        g_renderer = renderer;
 
         id launcher = nil;
         if (launcherCls) {
@@ -569,27 +758,16 @@ static void launch_mod_runtime(void) {
                 if ([launcher respondsToSelector:@selector(setSecure:)]) {
                     ((void (*)(id, SEL, BOOL))objc_msgSend)(launcher, @selector(setSecure:), YES);
                 }
-                __weak id weakRenderer = renderer;
-                __weak UIView *weakMetalView = metalView;
                 if ([launcher respondsToSelector:@selector(setOnToggleMenu:)]) {
                     void (^toggleBlock)(void) = ^{
-                        id r = weakRenderer;
-                        UIView *mv = weakMetalView;
-                        if (r && [r respondsToSelector:@selector(toggleMenuVisible)]) {
-                            ((void (*)(id, SEL))objc_msgSend)(r, @selector(toggleMenuVisible));
-                            BOOL vis = ((BOOL (*)(id, SEL))objc_msgSend)(r, @selector(isMenuVisible));
-                            if (mv && [mv respondsToSelector:@selector(setMenuVisible:)]) {
-                                ((void (*)(id, SEL, BOOL))objc_msgSend)(mv, @selector(setMenuVisible:), vis);
-                            }
-                        }
+                        manual_toggle_menu();
                     };
                     ((void (*)(id, SEL, id))objc_msgSend)(launcher, @selector(setOnToggleMenu:), toggleBlock);
                 }
                 if ([launcher respondsToSelector:@selector(setMenuVisibilityProvider:)]) {
                     BOOL (^visBlock)(void) = ^BOOL{
-                        id r = weakRenderer;
-                        if (r && [r respondsToSelector:@selector(isMenuVisible)]) {
-                            return ((BOOL (*)(id, SEL))objc_msgSend)(r, @selector(isMenuVisible));
+                        if (g_renderer && [g_renderer respondsToSelector:@selector(isMenuVisible)]) {
+                            return ((BOOL (*)(id, SEL))objc_msgSend)(g_renderer, @selector(isMenuVisible));
                         }
                         return NO;
                     };
@@ -608,10 +786,17 @@ static void launch_mod_runtime(void) {
                     if (fw) {
                         fw.hidden = NO;
                         fw.alpha = 1.0;
+                        fw.windowLevel = 5000.0;
+                        fw.userInteractionEnabled = YES;
+                        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:[MeemoTapProxy shared]
+                                                                                              action:@selector(onFloatingTapped:)];
+                        tap.cancelsTouchesInView = NO;
+                        [fw addGestureRecognizer:tap];
                     }
                 }
             }
         }
+        g_launcher = launcher;
 
         if (bootstrap) {
             if (secureView && [bootstrap respondsToSelector:@selector(setOverlaySecureView:)]) {
@@ -656,8 +841,8 @@ static void launch_mod_runtime(void) {
         g1 = ((GateFn)(meemoBase + 0x124b080))();
         g3 = ((GateFn)(meemoBase + 0x1a7f68))();
     }
-    show_status_toast([NSString stringWithFormat:@"Meemo Bypass Active [G1:%u G3:%u]", g1, g3]);
-    trace_gate3_if_needed(meemoBase, g3);
+    show_status_toast([NSString stringWithFormat:@"Meemo [G1:%u G3:%u R:%d]", g1, g3, (g_renderer != nil)]);
+    write_full_diagnostic_dump(meemoBase, g1, g3, g_renderer, g_launcher);
 
     [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer * _Nonnull timer) {
         suppress_login_and_get_game_window(NULL);
@@ -668,7 +853,7 @@ static void launch_mod_runtime(void) {
 // 8. Entry Point
 // ==========================================
 __attribute__((constructor))
-static void init_meemo_safe_bypass(void) {
+static void init_meemo_diag_bypass(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
