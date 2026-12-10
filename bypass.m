@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
-#import <objc/message.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 
@@ -26,13 +25,52 @@ static BOOL safe_read_bytes(uintptr_t addr, void *buf, size_t size) {
     return (kr == KERN_SUCCESS && outSize == size);
 }
 
+static NSString *safe_read_cstring(uintptr_t addr, size_t maxLen) {
+    char buffer[512];
+    if (maxLen >= sizeof(buffer)) maxLen = sizeof(buffer) - 1;
+    memset(buffer, 0, sizeof(buffer));
+    for (size_t i = 0; i < maxLen; i++) {
+        char c = 0;
+        if (!safe_read_bytes(addr + i, &c, 1)) return nil;
+        if (c == '\0') {
+            if (i == 0) return nil;
+            return [NSString stringWithUTF8String:buffer];
+        }
+        if ((unsigned char)c < 0x20 && c != '\n' && c != '\r' && c != '\t') {
+            return nil;
+        }
+        buffer[i] = c;
+    }
+    return nil;
+}
+
+static NSString *resolve_pointer_string(uintptr_t rawPtr) {
+    uintptr_t ptr = strip_pac(rawPtr);
+    if (ptr < 0x100000000ULL) return nil;
+
+    NSString *direct = safe_read_cstring(ptr, 300);
+    if (direct.length >= 2) return direct;
+
+    uint64_t cfDataPtr = 0;
+    if (safe_read_bytes(ptr + 0x10, &cfDataPtr, sizeof(uint64_t))) {
+        uintptr_t cleanCf = strip_pac(cfDataPtr);
+        if (cleanCf >= 0x100000000ULL) {
+            NSString *cfStr = safe_read_cstring(cleanCf, 300);
+            if (cfStr.length >= 1) {
+                return [NSString stringWithFormat:@"@\"%@\"", cfStr];
+            }
+        }
+    }
+    return nil;
+}
+
 // ==========================================
 // 2. Top-Most Passthrough Console
 // ==========================================
-@interface HelperScanWindow : UIWindow
+@interface HelpersDetailWindow : UIWindow
 @end
 
-@implementation HelperScanWindow
+@implementation HelpersDetailWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
     if (hitView == self || hitView == self.rootViewController.view) {
@@ -42,8 +80,8 @@ static BOOL safe_read_bytes(uintptr_t addr, void *buf, size_t size) {
 }
 @end
 
-@interface MeemoHelperScanConsole : NSObject
-@property (nonatomic, strong) HelperScanWindow *consoleWindow;
+@interface MeemoHelpersDetailConsole : NSObject
+@property (nonatomic, strong) HelpersDetailWindow *consoleWindow;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIView *containerView;
 @property (nonatomic, strong) UIButton *toggleBtn;
@@ -54,15 +92,15 @@ static BOOL safe_read_bytes(uintptr_t addr, void *buf, size_t size) {
 - (void)displayText:(NSString *)text;
 @end
 
-static void run_helper_and_runtime_scan(void);
+static void run_helpers_detail_scan(void);
 
-@implementation MeemoHelperScanConsole
+@implementation MeemoHelpersDetailConsole
 
 + (instancetype)shared {
-    static MeemoHelperScanConsole *inst = nil;
+    static MeemoHelpersDetailConsole *inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        inst = [[MeemoHelperScanConsole alloc] init];
+        inst = [[MeemoHelpersDetailConsole alloc] init];
     });
     return inst;
 }
@@ -85,10 +123,10 @@ static void run_helper_and_runtime_scan(void);
 
     CGRect screenBounds = [UIScreen mainScreen].bounds;
     if (targetScene) {
-        self.consoleWindow = [[HelperScanWindow alloc] initWithWindowScene:targetScene];
+        self.consoleWindow = [[HelpersDetailWindow alloc] initWithWindowScene:targetScene];
         self.consoleWindow.frame = screenBounds;
     } else {
-        self.consoleWindow = [[HelperScanWindow alloc] initWithFrame:screenBounds];
+        self.consoleWindow = [[HelpersDetailWindow alloc] initWithFrame:screenBounds];
     }
 
     self.consoleWindow.windowLevel = 10000000.0;
@@ -107,7 +145,7 @@ static void run_helper_and_runtime_scan(void);
     self.toggleBtn.layer.cornerRadius = 8;
     self.toggleBtn.layer.borderWidth = 1.5;
     self.toggleBtn.layer.borderColor = accentCyan.CGColor;
-    [self.toggleBtn setTitle:@"HELPER & RUNTIME [0-HOOK]" forState:UIControlStateNormal];
+    [self.toggleBtn setTitle:@"HELPERS DETAIL [0-HOOK]" forState:UIControlStateNormal];
     [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
     self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
@@ -144,7 +182,7 @@ static void run_helper_and_runtime_scan(void);
     [hideBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
     UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 126, 24)];
-    titleLbl.text = @"Slot Decoder & Helper Globals";
+    titleLbl.text = @"Helper Inputs & SDK Init";
     titleLbl.textColor = [UIColor systemGreenColor];
     titleLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
 
@@ -153,7 +191,7 @@ static void run_helper_and_runtime_scan(void);
     self.logView.textColor = [UIColor whiteColor];
     self.logView.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightMedium];
     self.logView.editable = NO;
-    self.logView.text = @"[*] Testing 0x1c799c decoder, scanning helper globals & startRuntime...\n";
+    self.logView.text = @"[*] Extracting symbols/strings inside 0x1c572c, 0x1a7f68, 0x5c1914 & 0x124cad0...\n";
 
     [self.containerView addSubview:titleLbl];
     [self.containerView addSubview:copyBtn];
@@ -202,20 +240,37 @@ static void run_helper_and_runtime_scan(void);
 @end
 
 // ==========================================
-// 3. Global Reference & Runtime Scanner
+// 3. Symbol & String Reference Extractor
 // ==========================================
-static void scan_globals_in_range(uintptr_t startAddr,
+static NSString *describe_symbol(uintptr_t rawAddr, uintptr_t meemoBase) {
+    uintptr_t addr = strip_pac(rawAddr);
+    Dl_info info;
+    if (dladdr((void *)addr, &info) && info.dli_fname) {
+        const char *shortName = strrchr(info.dli_fname, '/');
+        shortName = shortName ? shortName + 1 : info.dli_fname;
+        uintptr_t off = addr - (uintptr_t)info.dli_fbase;
+        if (info.dli_sname) {
+            return [NSString stringWithFormat:@"%s (%s + 0x%lx)", info.dli_sname, shortName, (unsigned long)off];
+        }
+        return [NSString stringWithFormat:@"%s + 0x%lx", shortName, (unsigned long)off];
+    }
+    if (meemoBase > 0 && addr > meemoBase && (addr - meemoBase) < 0x8000000) {
+        return [NSString stringWithFormat:@"MeemoApp + 0x%lx", (unsigned long)(addr - meemoBase)];
+    }
+    return nil;
+}
+
+static void extract_refs_in_range(uintptr_t startAddr,
                                   uintptr_t endAddr,
                                   uintptr_t meemoBase,
                                   NSString *title,
-                                  NSDictionary<NSNumber *, NSString *> *methodMap,
                                   NSMutableString *out) {
     [out appendFormat:@"\n=== %@ (@ MeemoApp + 0x%lx .. 0x%lx) ===\n",
      title, (unsigned long)(startAddr - meemoBase), (unsigned long)(endAddr - meemoBase)];
 
     uint64_t adrpPages[32] = {0};
     BOOL adrpValid[32] = {NO};
-    NSMutableSet<NSNumber *> *seenOffsets = [NSMutableSet set];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
 
     for (uintptr_t pc = startAddr; pc < endAddr; pc += 4) {
         uint32_t insn = 0;
@@ -240,32 +295,43 @@ static void scan_globals_in_range(uintptr_t startAddr,
             if (rn < 31 && adrpValid[rn]) {
                 uintptr_t target = adrpPages[rn] + imm12;
                 if (rd < 31) { adrpPages[rd] = target; adrpValid[rd] = YES; }
-                uintptr_t gOff = target - meemoBase;
-                if (target > meemoBase && gOff >= 0x5000000 && gOff < 0x6500000 && ![seenOffsets containsObject:@(gOff)]) {
-                    [seenOffsets addObject:@(gOff)];
-                    uint64_t val = 0;
-                    safe_read_bytes(target, &val, 8);
-                    [out appendFormat:@"  +0x%lx: GLOBAL_ADDR MeemoApp + 0x%lx (qword=0x%llx)\n",
-                     (unsigned long)relOff, (unsigned long)gOff, val];
+                NSString *str = resolve_pointer_string(target);
+                if (str) {
+                    NSString *line = [NSString stringWithFormat:@"STR %@", str];
+                    if (![seen containsObject:line]) {
+                        [seen addObject:line];
+                        [out appendFormat:@"  +0x%lx: %@\n", (unsigned long)relOff, line];
+                    }
                 }
             } else if (rd < 31) {
                 adrpValid[rd] = NO;
             }
-        } else if ((insn & 0x3FC00000) == 0x39400000) {
+        } else if ((insn & 0xFFC00000) == 0xF9400000) {
             uint32_t rt = insn & 0x1F;
             uint32_t rn = (insn >> 5) & 0x1F;
-            uint32_t sizeBits = (insn >> 30) & 0x3;
-            uint64_t scale = 1ULL << sizeBits;
-            uint64_t off = ((insn >> 10) & 0xFFF) * scale;
+            uint64_t off = ((insn >> 10) & 0xFFF) * 8;
             if (rn < 31 && adrpValid[rn]) {
-                uintptr_t target = adrpPages[rn] + off;
-                uintptr_t gOff = target - meemoBase;
-                if (target > meemoBase && gOff >= 0x5000000 && gOff < 0x6500000 && ![seenOffsets containsObject:@(gOff)]) {
-                    [seenOffsets addObject:@(gOff)];
-                    uint64_t val = 0;
-                    safe_read_bytes(target, &val, (size_t)scale);
-                    [out appendFormat:@"  +0x%lx: LDR_GLOBAL (%lluB) [MeemoApp + 0x%lx] = 0x%llx\n",
-                     (unsigned long)relOff, scale, (unsigned long)gOff, val];
+                uintptr_t ptrAddr = adrpPages[rn] + off;
+                uint64_t loadedVal = 0;
+                if (safe_read_bytes(ptrAddr, &loadedVal, 8) && loadedVal > 0x100000000ULL) {
+                    uintptr_t cleanVal = strip_pac(loadedVal);
+                    NSString *str = resolve_pointer_string(cleanVal);
+                    if (str) {
+                        NSString *line = [NSString stringWithFormat:@"LDR_STR %@", str];
+                        if (![seen containsObject:line]) {
+                            [seen addObject:line];
+                            [out appendFormat:@"  +0x%lx: %@\n", (unsigned long)relOff, line];
+                        }
+                    } else {
+                        NSString *sym = describe_symbol(cleanVal, meemoBase);
+                        if (sym && ![sym hasPrefix:@"MeemoApp + 0x11"]) {
+                            NSString *line = [NSString stringWithFormat:@"LDR_SYM %@", sym];
+                            if (![seen containsObject:line]) {
+                                [seen addObject:line];
+                                [out appendFormat:@"  +0x%lx: %@\n", (unsigned long)relOff, line];
+                            }
+                        }
+                    }
                 }
             }
             if (rt < 31) adrpValid[rt] = NO;
@@ -273,93 +339,58 @@ static void scan_globals_in_range(uintptr_t startAddr,
             int64_t off = (int64_t)(insn & 0x03FFFFFF);
             if (off & 0x02000000) off |= ~0x03FFFFFFULL;
             uintptr_t target = pc + (uint64_t)(off << 2);
-            uintptr_t tOff = target - meemoBase;
-            NSString *mName = (target > meemoBase) ? methodMap[@(tOff)] : nil;
-            if (mName) {
-                [out appendFormat:@"  +0x%lx: BL %@ (+0x%lx)\n", (unsigned long)relOff, mName, (unsigned long)tOff];
-            } else if (target > meemoBase && tOff < 0x5000000) {
-                [out appendFormat:@"  +0x%lx: BL MeemoApp + 0x%lx\n", (unsigned long)relOff, (unsigned long)tOff];
+            NSString *sym = describe_symbol(target, meemoBase);
+            if (sym) {
+                [out appendFormat:@"  +0x%lx: BL %@\n", (unsigned long)relOff, sym];
             }
         }
     }
 }
 
-static void run_helper_and_runtime_scan(void) {
+static void run_helpers_detail_scan(void) {
     NSMutableString *report = [NSMutableString string];
-    [report appendString:@"=== MeemoApp SLOT DECODER, HELPER GLOBALS & STARTRUNTIME (0 HOOKS) ===\n"];
+    [report appendString:@"=== MeemoApp HELPERS & SDK INIT DETAIL SCAN (0 HOOKS) ===\n"];
 
     uintptr_t meemoBase = 0;
-    NSMutableDictionary<NSNumber *, NSString *> *methodMap = [NSMutableDictionary dictionary];
-
-    unsigned int numClasses = 0;
-    Class *allClasses = objc_copyClassList(&numClasses);
-    for (unsigned int i = 0; i < numClasses; i++) {
-        Class c = allClasses[i];
-        const char *img = class_getImageName(c);
-        if (img && strstr(img, "MeemoApp")) {
-            NSString *cName = [NSString stringWithUTF8String:class_getName(c)];
-            Class classesToInspect[2] = { c, object_getClass(c) };
-            for (int k = 0; k < 2; k++) {
-                unsigned int mCount = 0;
-                Method *methods = class_copyMethodList(classesToInspect[k], &mCount);
-                for (unsigned int m = 0; m < mCount; m++) {
-                    IMP imp = method_getImplementation(methods[m]);
-                    Dl_info info;
-                    if (dladdr((void *)imp, &info) && info.dli_fname && strstr(info.dli_fname, "MeemoApp")) {
-                        if (meemoBase == 0) meemoBase = (uintptr_t)info.dli_fbase;
-                        uintptr_t off = (uintptr_t)imp - meemoBase;
-                        NSString *prefix = (k == 1) ? @"+" : @"-";
-                        methodMap[@(off)] = [NSString stringWithFormat:@"%@[%@ %s]", prefix, cName, sel_getName(method_getName(methods[m]))];
-                    }
-                }
-                if (methods) free(methods);
-            }
+    Class nvxCls = objc_getClass("NVX_8A41C0");
+    if (nvxCls) {
+        Dl_info info;
+        IMP imp = class_getMethodImplementation(object_getClass(nvxCls), NSSelectorFromString(@"sharedBootstrap"));
+        if (dladdr((void *)imp, &info) && info.dli_fbase) {
+            meemoBase = (uintptr_t)info.dli_fbase;
         }
     }
-    if (allClasses) free(allClasses);
 
     if (meemoBase == 0) {
         [report appendString:@"ERROR: MeemoApp base not found.\n"];
-        [[MeemoHelperScanConsole shared] displayText:report];
+        [[MeemoHelpersDetailConsole shared] displayText:report];
         return;
     }
 
-    // 1. Test Built-in Slot Decoder 0x1c799c(0x3e9) & 0x1c799c(0x3ea)
-    uint64_t (*fn_1c799c)(uint32_t) = (uint64_t (*)(uint32_t))(meemoBase + 0x1c799c);
-    uint64_t decoded_3e9 = fn_1c799c(0x3e9);
-    uint64_t decoded_3ea = fn_1c799c(0x3ea);
-    [report appendFormat:@"[*] Built-in SlotDecoder 0x1c799c(0x3e9) [var3 / GNames?]      = 0x%llx\n", decoded_3e9];
-    [report appendFormat:@"[*] Built-in SlotDecoder 0x1c799c(0x3ea) [var2 / GUObjectArray?] = 0x%llx\n", decoded_3ea];
-
-    // 2. Scan Global References inside Helper_0x1c572c and Helper_0x1a7f68
-    scan_globals_in_range(meemoBase + 0x1c572c, meemoBase + 0x1c63b4, meemoBase,
-                          @"Helper_0x1c572c_Globals", methodMap, report);
-    scan_globals_in_range(meemoBase + 0x1a7f68, meemoBase + 0x1a8c18, meemoBase,
-                          @"Helper_0x1a7f68_Globals", methodMap, report);
-
-    // 3. Scan Global References & Calls inside [NVX_8A41C0 startRuntime] (+0x124d1c4 .. +0x124d984)
-    scan_globals_in_range(meemoBase + 0x124d1c4, meemoBase + 0x124d984, meemoBase,
-                          @"NVX_8A41C0_startRuntime_Flow", methodMap, report);
+    extract_refs_in_range(meemoBase + 0x1c572c, meemoBase + 0x1c63b4, meemoBase, @"Helper_0x1c572c", report);
+    extract_refs_in_range(meemoBase + 0x5c1914, meemoBase + 0x5c2100, meemoBase, @"SubFunc_0x5c1914", report);
+    extract_refs_in_range(meemoBase + 0x1a7f68, meemoBase + 0x1a8c18, meemoBase, @"Helper_0x1a7f68", report);
+    extract_refs_in_range(meemoBase + 0x124cad0, meemoBase + 0x124d1c0, meemoBase, @"SDK_Init_0x124cad0", report);
 
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
-    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_helper_and_runtime_scan.txt"];
+    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_helpers_detail.txt"];
     [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    [[MeemoHelperScanConsole shared] displayText:report];
+    [[MeemoHelpersDetailConsole shared] displayText:report];
 }
 
 // ==========================================
 // 4. Entry Point (0 Hooks)
 // ==========================================
 __attribute__((constructor))
-static void init_meemo_helper_scan(void) {
+static void init_meemo_helpers_detail(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [[MeemoHelperScanConsole shared] setupUI];
+            [[MeemoHelpersDetailConsole shared] setupUI];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                run_helper_and_runtime_scan();
+                run_helpers_detail_scan();
             });
         });
     });
