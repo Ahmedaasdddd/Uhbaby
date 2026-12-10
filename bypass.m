@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 
@@ -67,10 +68,10 @@ static NSString *resolve_pointer_string(uintptr_t rawPtr) {
 // ==========================================
 // 2. Top-Most Passthrough Console
 // ==========================================
-@interface UIClassesWindow : UIWindow
+@interface MasterScanWindow : UIWindow
 @end
 
-@implementation UIClassesWindow
+@implementation MasterScanWindow
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     UIView *hitView = [super hitTest:point withEvent:event];
     if (hitView == self || hitView == self.rootViewController.view) {
@@ -80,8 +81,8 @@ static NSString *resolve_pointer_string(uintptr_t rawPtr) {
 }
 @end
 
-@interface MeemoUIClassesConsole : NSObject
-@property (nonatomic, strong) UIClassesWindow *consoleWindow;
+@interface MeemoMasterScanConsole : NSObject
+@property (nonatomic, strong) MasterScanWindow *consoleWindow;
 @property (nonatomic, strong) UITextView *logView;
 @property (nonatomic, strong) UIView *containerView;
 @property (nonatomic, strong) UIButton *toggleBtn;
@@ -92,15 +93,15 @@ static NSString *resolve_pointer_string(uintptr_t rawPtr) {
 - (void)displayText:(NSString *)text;
 @end
 
-static void run_ui_classes_scan(void);
+static void run_master_blueprint_scan(NSString *uiWindowSnapshot);
 
-@implementation MeemoUIClassesConsole
+@implementation MeemoMasterScanConsole
 
 + (instancetype)shared {
-    static MeemoUIClassesConsole *inst = nil;
+    static MeemoMasterScanConsole *inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        inst = [[MeemoUIClassesConsole alloc] init];
+        inst = [[MeemoMasterScanConsole alloc] init];
     });
     return inst;
 }
@@ -123,10 +124,10 @@ static void run_ui_classes_scan(void);
 
     CGRect screenBounds = [UIScreen mainScreen].bounds;
     if (targetScene) {
-        self.consoleWindow = [[UIClassesWindow alloc] initWithWindowScene:targetScene];
+        self.consoleWindow = [[MasterScanWindow alloc] initWithWindowScene:targetScene];
         self.consoleWindow.frame = screenBounds;
     } else {
-        self.consoleWindow = [[UIClassesWindow alloc] initWithFrame:screenBounds];
+        self.consoleWindow = [[MasterScanWindow alloc] initWithFrame:screenBounds];
     }
 
     self.consoleWindow.windowLevel = 10000000.0;
@@ -140,14 +141,14 @@ static void run_ui_classes_scan(void);
     UIColor *accentCyan = [UIColor colorWithRed:0.0 green:0.95 blue:1.0 alpha:1.0];
 
     self.toggleBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.toggleBtn.frame = CGRectMake(16, 42, 182, 32);
+    self.toggleBtn.frame = CGRectMake(16, 42, 186, 32);
     self.toggleBtn.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.09 alpha:0.98];
     self.toggleBtn.layer.cornerRadius = 8;
     self.toggleBtn.layer.borderWidth = 1.5;
     self.toggleBtn.layer.borderColor = accentCyan.CGColor;
-    [self.toggleBtn setTitle:@"UI & RENDERER [0-HOOK]" forState:UIControlStateNormal];
+    [self.toggleBtn setTitle:@"MASTER BLUEPRINT [0-HOOK]" forState:UIControlStateNormal];
     [self.toggleBtn setTitleColor:accentCyan forState:UIControlStateNormal];
-    self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightBold];
+    self.toggleBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:9.2 weight:UIFontWeightBold];
     [self.toggleBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
@@ -182,7 +183,7 @@ static void run_ui_classes_scan(void);
     [hideBtn addTarget:self action:@selector(toggleConsole) forControlEvents:UIControlEventTouchUpInside];
 
     UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(10, 6, w - 126, 24)];
-    titleLbl.text = @"Menu, Overlay & Metal Classes";
+    titleLbl.text = @"Final Blueprint Scan";
     titleLbl.textColor = [UIColor systemGreenColor];
     titleLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightBold];
 
@@ -191,7 +192,7 @@ static void run_ui_classes_scan(void);
     self.logView.textColor = [UIColor whiteColor];
     self.logView.font = [UIFont monospacedSystemFontOfSize:10.0 weight:UIFontWeightMedium];
     self.logView.editable = NO;
-    self.logView.text = @"[*] Inspecting NVX_6E23C9, NVX_4B87F2, NVX_7C14B8, NVX_3F92E1...\n";
+    self.logView.text = @"[*] Running full master blueprint scan (0 hooks)...\n";
 
     [self.containerView addSubview:titleLbl];
     [self.containerView addSubview:copyBtn];
@@ -240,16 +241,52 @@ static void run_ui_classes_scan(void);
 @end
 
 // ==========================================
-// 3. Class & Method Call Graph Inspector
+// 3. Live UIWindow Hierarchy Snapshot (Main Thread)
 // ==========================================
-static void dump_class_info(const char *className, uintptr_t meemoBase, NSMutableString *out) {
+static NSString *capture_live_windows_snapshot(void) {
+    NSMutableString *snap = [NSMutableString string];
+    [snap appendString:@"=== 1. LIVE UIWINDOWS & LOGIN VIEW HIERARCHY ===\n"];
+
+    NSInteger sceneIdx = 0;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            UIWindowScene *ws = (UIWindowScene *)scene;
+            [snap appendFormat:@"Scene[%ld] state=%ld windows=%lu\n",
+             (long)sceneIdx++, (long)ws.activationState, (unsigned long)ws.windows.count];
+            for (UIWindow *win in ws.windows) {
+                UIViewController *rvc = win.rootViewController;
+                [snap appendFormat:@"  Window <%s: %p> level=%.1f key=%d hidden=%d alpha=%.2f frame=%@ rootVC=<%s: %p>\n",
+                 class_getName([win class]), win, win.windowLevel, win.isKeyWindow, win.hidden, win.alpha,
+                 NSStringFromCGRect(win.frame),
+                 rvc ? class_getName([rvc class]) : "nil", rvc];
+                for (UIView *sub in win.subviews) {
+                    [snap appendFormat:@"    Subview <%s: %p> hidden=%d frame=%@ tag=%ld\n",
+                     class_getName([sub class]), sub, sub.hidden, NSStringFromCGRect(sub.frame), (long)sub.tag];
+                }
+                if (rvc && rvc.view) {
+                    for (UIView *sub in rvc.view.subviews) {
+                        [snap appendFormat:@"    RootVC.view Subview <%s: %p> hidden=%d frame=%@\n",
+                         class_getName([sub class]), sub, sub.hidden, NSStringFromCGRect(sub.frame)];
+                    }
+                }
+            }
+        }
+    }
+    return snap;
+}
+
+// ==========================================
+// 4. Class, Ivar, Method & Deep Code Analyzer
+// ==========================================
+static void dump_class_full(const char *className, uintptr_t meemoBase, NSMutableString *out) {
     Class cls = objc_getClass(className);
     if (!cls) {
         [out appendFormat:@"\n--- Class %s: NOT FOUND ---\n", className];
         return;
     }
     Class superCls = class_getSuperclass(cls);
-    [out appendFormat:@"\n--- Class %s : %s ---\n", className, superCls ? class_getName(superCls) : "nil"];
+    [out appendFormat:@"\n--- Class %s : %s (instanceSize=0x%zx) ---\n",
+     className, superCls ? class_getName(superCls) : "nil", class_getInstanceSize(cls)];
 
     unsigned int ivarCount = 0;
     Ivar *ivars = class_copyIvarList(cls, &ivarCount);
@@ -280,12 +317,12 @@ static void dump_class_info(const char *className, uintptr_t meemoBase, NSMutabl
     }
 }
 
-static void scan_calls_in_range(uintptr_t startAddr,
-                                uintptr_t endAddr,
-                                uintptr_t meemoBase,
-                                NSString *title,
-                                NSDictionary<NSNumber *, NSString *> *methodMap,
-                                NSMutableString *out) {
+static void deep_scan_code_range(uintptr_t startAddr,
+                                 uintptr_t endAddr,
+                                 uintptr_t meemoBase,
+                                 NSString *title,
+                                 NSDictionary<NSNumber *, NSString *> *methodMap,
+                                 NSMutableString *out) {
     [out appendFormat:@"\n=== %@ (@ MeemoApp + 0x%lx .. 0x%lx) ===\n",
      title, (unsigned long)(startAddr - meemoBase), (unsigned long)(endAddr - meemoBase)];
 
@@ -315,25 +352,38 @@ static void scan_calls_in_range(uintptr_t startAddr,
             if (rn < 31 && adrpValid[rn]) {
                 uintptr_t target = adrpPages[rn] + imm12;
                 if (rd < 31) { adrpPages[rd] = target; adrpValid[rd] = YES; }
+                uintptr_t gOff = target - meemoBase;
                 NSString *str = resolve_pointer_string(target);
                 if (str) {
-                    [out appendFormat:@"  +0x%lx: STR %@\n", (unsigned long)relOff, str];
+                    [out appendFormat:@"  +0x%lx: STR %@ (MeemoApp + 0x%lx)\n",
+                     (unsigned long)relOff, str, (unsigned long)gOff];
+                } else if (target > meemoBase && gOff >= 0x5000000 && gOff < 0x6500000) {
+                    uint64_t qv = 0;
+                    safe_read_bytes(target, &qv, 8);
+                    [out appendFormat:@"  +0x%lx: DATA_PTR MeemoApp + 0x%lx (qword=0x%llx)\n",
+                     (unsigned long)relOff, (unsigned long)gOff, qv];
                 }
             } else if (rd < 31) {
                 adrpValid[rd] = NO;
             }
-        } else if ((insn & 0xFFC00000) == 0xF9400000) {
+        } else if ((insn & 0x3FC00000) == 0x39400000) {
             uint32_t rt = insn & 0x1F;
             uint32_t rn = (insn >> 5) & 0x1F;
-            uint64_t off = ((insn >> 10) & 0xFFF) * 8;
+            uint32_t sizeBits = (insn >> 30) & 0x3;
+            uint64_t scale = 1ULL << sizeBits;
+            uint64_t off = ((insn >> 10) & 0xFFF) * scale;
             if (rn < 31 && adrpValid[rn]) {
                 uintptr_t ptrAddr = adrpPages[rn] + off;
+                uintptr_t gOff = ptrAddr - meemoBase;
                 uint64_t loadedVal = 0;
-                if (safe_read_bytes(ptrAddr, &loadedVal, 8) && loadedVal > 0x100000000ULL) {
+                if (safe_read_bytes(ptrAddr, &loadedVal, (size_t)scale)) {
                     uintptr_t cleanVal = strip_pac(loadedVal);
-                    NSString *str = resolve_pointer_string(cleanVal);
+                    NSString *str = (scale == 8) ? resolve_pointer_string(cleanVal) : nil;
                     if (str) {
                         [out appendFormat:@"  +0x%lx: LDR_STR %@\n", (unsigned long)relOff, str];
+                    } else if (ptrAddr > meemoBase && gOff >= 0x5000000 && gOff < 0x6500000) {
+                        [out appendFormat:@"  +0x%lx: LDR_GLOBAL (%lluB) [MeemoApp + 0x%lx] = 0x%llx\n",
+                         (unsigned long)relOff, scale, (unsigned long)gOff, loadedVal];
                     }
                 }
             }
@@ -353,12 +403,16 @@ static void scan_calls_in_range(uintptr_t startAddr,
     }
 }
 
-static void run_ui_classes_scan(void) {
+static void run_master_blueprint_scan(NSString *uiWindowSnapshot) {
     NSMutableString *report = [NSMutableString string];
-    [report appendString:@"=== MeemoApp UI, OVERLAY & RENDERER CLASSES SCAN (0 HOOKS) ===\n"];
+    [report appendString:@"=== MeemoApp MASTER BLUEPRINT SCAN (0 HOOKS) ===\n\n"];
+    if (uiWindowSnapshot) {
+        [report appendString:uiWindowSnapshot];
+    }
 
     uintptr_t meemoBase = 0;
     NSMutableDictionary<NSNumber *, NSString *> *methodMap = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *meemoClasses = [NSMutableArray array];
 
     unsigned int numClasses = 0;
     Class *allClasses = objc_copyClassList(&numClasses);
@@ -367,6 +421,7 @@ static void run_ui_classes_scan(void) {
         const char *img = class_getImageName(c);
         if (img && strstr(img, "MeemoApp")) {
             NSString *cName = [NSString stringWithUTF8String:class_getName(c)];
+            [meemoClasses addObject:cName];
             Class classesToInspect[2] = { c, object_getClass(c) };
             for (int k = 0; k < 2; k++) {
                 unsigned int mCount = 0;
@@ -389,47 +444,71 @@ static void run_ui_classes_scan(void) {
 
     if (meemoBase == 0) {
         [report appendString:@"ERROR: MeemoApp base not found.\n"];
-        [[MeemoUIClassesConsole shared] displayText:report];
+        [[MeemoMasterScanConsole shared] displayText:report];
         return;
     }
 
-    // 1. Dump the 4 core UI & Renderer classes
-    dump_class_info("NVX_6E23C9", meemoBase, report); // _launcherController
-    dump_class_info("NVX_4B87F2", meemoBase, report); // _overlaySecureView
-    dump_class_info("NVX_7C14B8", meemoBase, report); // _metalOverlayView
-    dump_class_info("NVX_3F92E1", meemoBase, report); // _overlayRenderer
+    [report appendFormat:@"\n=== 2. ALL MEEMOAPP OBJC CLASSES (%lu) ===\n", (unsigned long)meemoClasses.count];
+    for (NSString *cn in [meemoClasses sortedArrayUsingSelector:@selector(compare:)]) {
+        [report appendFormat:@"  %@\n", cn];
+    }
 
-    // 2. Scan mountOverlayInWindow:withConfig: (+0x124d984 .. +0x124e2e0)
-    scan_calls_in_range(meemoBase + 0x124d984, meemoBase + 0x124e2e0, meemoBase,
-                        @"NVX_8A41C0_mountOverlayInWindow", methodMap, report);
+    // 3. Full Class Dumps of Core Bootstrap, Slot Provider, and Auth/Login Classes
+    [report appendString:@"\n=== 3. CORE BOOTSTRAP & PROVIDER CLASSES ==="];
+    dump_class_full("NVX_8A41C0", meemoBase, report);
+    dump_class_full("NVX_B809F4", meemoBase, report);
+    dump_class_full("NVX_1A59E7", meemoBase, report);
+    dump_class_full("NVX_2D60A4", meemoBase, report);
+    for (NSString *cn in meemoClasses) {
+        if ([cn hasPrefix:@"NVX_"] &&
+            ![cn isEqualToString:@"NVX_8A41C0"] &&
+            ![cn isEqualToString:@"NVX_B809F4"] &&
+            ![cn isEqualToString:@"NVX_6E23C9"] &&
+            ![cn isEqualToString:@"NVX_4B87F2"] &&
+            ![cn isEqualToString:@"NVX_7C14B8"] &&
+            ![cn isEqualToString:@"NVX_3F92E1"] &&
+            ![cn isEqualToString:@"NVX_1A59E7"] &&
+            ![cn isEqualToString:@"NVX_2D60A4"]) {
+            dump_class_full(cn.UTF8String, meemoBase, report);
+        }
+    }
 
-    // 3. Scan setMenuVisible: (+0x124ece8 .. +0x124f010)
-    scan_calls_in_range(meemoBase + 0x124ece8, meemoBase + 0x124f010, meemoBase,
-                        @"NVX_8A41C0_setMenuVisible", methodMap, report);
+    // 4. Deep Code Scans of Post-Gate Slot Loader, startRuntime (with selectors!), and NVX_3F92E1 Renderer Init/Tick
+    deep_scan_code_range(meemoBase + 0x124b108, meemoBase + 0x124b1d0, meemoBase,
+                         @"PostGate_SlotLoader_With_Selectors (0x124b108..0x124b1d0)", methodMap, report);
 
-    // 4. Scan runtime helper funcs called in startRuntime (0x1297a38, 0x1297c78, 0x129bdf4)
-    scan_calls_in_range(meemoBase + 0x1297a38, meemoBase + 0x1297e80, meemoBase,
-                        @"Runtime_Config_Helpers (0x1297a38..0x1297e80)", methodMap, report);
+    deep_scan_code_range(meemoBase + 0x124d1c4, meemoBase + 0x124d984, meemoBase,
+                         @"NVX_8A41C0_startRuntime_With_Selectors (0x124d1c4..0x124d984)", methodMap, report);
+
+    deep_scan_code_range(meemoBase + 0x1284af8, meemoBase + 0x1285394, meemoBase,
+                         @"NVX_3F92E1_initWithView_device_permission (0x1284af8..0x1285394)", methodMap, report);
+
+    deep_scan_code_range(meemoBase + 0x1287de4, meemoBase + 0x12881c4, meemoBase,
+                         @"NVX_3F92E1_advanceInitialization (0x1287de4..0x12881c4)", methodMap, report);
+
+    deep_scan_code_range(meemoBase + 0x1289c98, meemoBase + 0x128a500, meemoBase,
+                         @"NVX_3F92E1_tick_Head (0x1289c98..0x128a500)", methodMap, report);
 
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
     NSString *docsDir = paths.firstObject ?: NSTemporaryDirectory();
-    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_ui_classes.txt"];
+    NSString *outPath = [docsDir stringByAppendingPathComponent:@"meemo_master_blueprint.txt"];
     [report writeToFile:outPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 
-    [[MeemoUIClassesConsole shared] displayText:report];
+    [[MeemoMasterScanConsole shared] displayText:report];
 }
 
 // ==========================================
-// 4. Entry Point (0 Hooks)
+// 5. Entry Point (0 Hooks)
 // ==========================================
 __attribute__((constructor))
-static void init_meemo_ui_classes(void) {
+static void init_meemo_master_scan(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [[MeemoUIClassesConsole shared] setupUI];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *winSnap = capture_live_windows_snapshot();
+            [[MeemoMasterScanConsole shared] setupUI];
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-                run_ui_classes_scan();
+                run_master_blueprint_scan(winSnap);
             });
         });
     });
